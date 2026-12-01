@@ -30,3 +30,7 @@ PrayerBar is not code-signed, so Windows SmartScreen may show "Windows protected
 ## Side by side with BatteryHub
 
 PrayerBar uses its own window classes, mutex, registry key, folders and autostart entry, so it runs next to an installed BatteryHub without interfering.
+
+## Attributions
+
+City data © GeoNames (geonames.org), CC BY 4.0.

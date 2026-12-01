@@ -26,6 +26,7 @@ version = "0.3.2"
 version = "0.62.2"
 features = [
   "Data_Json",
+  "Globalization",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Networking_WinHttp",

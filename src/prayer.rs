@@ -154,7 +154,7 @@ fn raw_times(lat: f64, lon: f64, date: NaiveDate, params: Parameters) -> Result<
         })
 }
 
-/// Times for one day, or `None` when they cannot be given sensibly:
+/// Times for the local calendar day `date` (in `utc_offset_minutes`), or `None` when they cannot be given sensibly:
 /// the sun does not rise/set (polar day or night), or the six times do not
 /// come out strictly increasing (extreme latitudes).
 ///
@@ -162,17 +162,31 @@ fn raw_times(lat: f64, lon: f64, date: NaiveDate, params: Parameters) -> Result<
 /// summer) the angle-based high-latitude rule is used: Fajr = sunrise and
 /// Isha = sunset, moved by (angle / 60) of the night, based on the unadjusted
 /// sunrise/sunset; the method's own Fajr/Isha adjustments are added after.
-pub fn day_times(lat: f64, lon: f64, date: NaiveDate, method: CalcMethod, asr: AsrMethod, ramadan: bool) -> Option<DayTimes> {
-    day_times_at(lat, lon, date, method, asr, ramadan).or_else(|| {
-        // salah mis-wraps hours on the rare day the solar transit lands within a
-        // minute of 00:00 UTC (only near the antimeridian). Retry 0.1 deg away and
-        // shift back by the equivalent 24 s; a genuine None (polar) stays None.
-        let d = if lon > 0.0 { -0.1 } else { 0.1 };
-        let mut dt = day_times_at(lat, lon + d, date, method, asr, ramadan)?;
-        for (_, t) in dt.times.iter_mut() {
-            *t += Duration::seconds((d * 240.0) as i64);
-        }
-        Some(dt)
+pub fn day_times(lat: f64, lon: f64, date: NaiveDate, utc_offset_minutes: i32, method: CalcMethod, asr: AsrMethod, ramadan: bool) -> Option<DayTimes> {
+    // salah works on UTC dates and returns one transit per UTC date. Near the
+    // antimeridian (transit close to 00:00 UTC) that mislabels days: the local day
+    // can be the previous/next salah date, a UTC date can hold two transits, and
+    // folded night lengths break. So: pick the salah date whose Dhuhr falls on
+    // `date` in the given offset (date, date-1, date+1); if none works, repeat
+    // with the longitude moved 15 degrees east/west (moves the transit by exactly
+    // one hour, well away from 00:00 UTC) and shift the times back by that hour.
+    let off = Duration::minutes(utc_offset_minutes as i64);
+    [0i64, 1, -1].into_iter().find_map(|shift_hours| {
+        // longitude moved by 15 deg * shift_hours east; events then come that much earlier
+        let lon_eff = lon + 15.0 * shift_hours as f64;
+        let back = Duration::hours(shift_hours);
+        [0i64, -1, 1].into_iter().find_map(|delta| {
+            let s = date.checked_add_signed(Duration::days(delta))?;
+            let mut dt = day_times_at(lat, lon_eff, s, method, asr, ramadan)?;
+            for (_, t) in dt.times.iter_mut() {
+                *t += back;
+            }
+            if (dt.times[2].1 + off).date_naive() != date {
+                return None;
+            }
+            dt.date = date;
+            Some(dt)
+        })
     })
 }
 
@@ -219,7 +233,7 @@ fn day_times_at(lat: f64, lon: f64, date: NaiveDate, method: CalcMethod, asr: As
         let today = raw_times(lat, lon, date, bare).ok()?;
         let tomorrow = raw_times(lat, lon, date.succ_opt()?, bare).ok()?;
         let (sunrise0, sunset0) = (today.time(Prayer::Sunrise), today.time(Prayer::Maghrib));
-        let night = tomorrow.time(Prayer::Sunrise) - sunset0;
+        let night = Duration::seconds((tomorrow.time(Prayer::Sunrise) - sunset0).num_seconds().rem_euclid(86_400));
         let part = |angle: f64| Duration::seconds((night.num_seconds() as f64 * angle / 60.0) as i64);
         if fajr_fb {
             fajr = sunrise0 - part(f) + Duration::minutes(params.time_adjustments(Prayer::Fajr));
@@ -275,7 +289,7 @@ mod tests {
 
     /// Local HH:MM strings -> expected UTC instants; each computed time must be within 2 min.
     fn check(lat: f64, lon: f64, date: NaiveDate, m: CalcMethod, a: AsrMethod, ramadan: bool, off: i64, exp: [&str; 6]) {
-        let dt = day_times(lat, lon, date, m, a, ramadan).expect("times");
+        let dt = day_times(lat, lon, date, (off * 60) as i32, m, a, ramadan).expect("times");
         for (i, (slot, got)) in dt.times.iter().enumerate() {
             assert_eq!(*slot, Slot::ALL[i]);
             let (h, mi) = exp[i].split_once(':').unwrap();
@@ -330,7 +344,7 @@ mod tests {
     }
 
     fn amman(date: NaiveDate) -> DayTimes {
-        day_times(31.9539, 35.9106, date, CalcMethod::Jordan, STD, false).unwrap()
+        day_times(31.9539, 35.9106, date, 180, CalcMethod::Jordan, STD, false).unwrap()
     }
     fn local(date: NaiveDate, h: u32, m: u32) -> DateTime<Utc> {
         Utc.from_utc_datetime(&date.and_hms_opt(h, m, 0).unwrap()) - Duration::hours(3)
@@ -369,7 +383,7 @@ mod tests {
 
     #[test]
     fn high_latitude_summer_has_ordered_times() {
-        let dt = day_times(64.1466, -21.9426, d(2026, 6, 21), CalcMethod::MuslimWorldLeague, STD, false).expect("some");
+        let dt = day_times(64.1466, -21.9426, d(2026, 6, 21), 0, CalcMethod::MuslimWorldLeague, STD, false).expect("some");
         for w in dt.times.windows(2) {
             assert!(w[0].1 < w[1].1, "{:?} {} !< {:?} {}", w[0].0, w[0].1, w[1].0, w[1].1);
         }
@@ -401,7 +415,7 @@ mod tests {
                 let lat = step as f64 * 0.5;
                 for m in ALL_METHODS {
                     for a in [AsrMethod::Standard, AsrMethod::Hanafi] {
-                        match day_times(lat, 10.0, date, m, a, false) {
+                        match day_times(lat, 10.0, date, 60, m, a, false) {
                             Some(dt) => {
                                 some += 1;
                                 for w in dt.times.windows(2) {
@@ -447,13 +461,44 @@ mod tests {
             for lon in (-180..=165).step_by(15) {
                 for lat in (-45..=45).step_by(5) {
                     for m in ALL_METHODS {
-                        let dt = day_times(lat as f64, lon as f64, date, m, STD, false)
+                        let dt = day_times(lat as f64, lon as f64, date, (lon as f64 / 15.0).round() as i32 * 60, m, STD, false)
                             .unwrap_or_else(|| panic!("None at {lat},{lon} {date} {m:?}"));
                         for w in dt.times.windows(2) {
                             assert!(w[0].1 < w[1].1, "{lat},{lon} {date} {m:?}: {:?} !< {:?}", w[0], w[1]);
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn suva_fiji_local_day() {
+        check(-18.1416, 178.4419, d(2026, 10, 15), CalcMethod::MuslimWorldLeague, STD, false, 12, ["04:24", "05:38", "11:52", "15:11", "18:07", "19:17"]);
+    }
+    #[test]
+    fn apia_samoa_local_day() {
+        check(-13.8333, -171.75, d(2026, 10, 15), CalcMethod::MuslimWorldLeague, STD, false, 13, ["04:48", "06:01", "12:13", "15:25", "18:25", "19:33"]);
+    }
+
+    /// Dhuhr stays on the requested local day and advances ~24 h per day across the date line.
+    #[test]
+    fn date_line_continuity() {
+        let places = [(-18.1416, 178.4419, 12), (-16.4167, 179.3833, 12), (-13.8333, -171.75, 13), (-21.1394, -175.2018, 13)];
+        for (lat, lon, h) in places {
+            let mut prev: Option<DateTime<Utc>> = None;
+            for day in 0..365 {
+                let date = d(2026, 1, 1) + Duration::days(day);
+                let dt = day_times(lat, lon, date, h * 60, CalcMethod::MuslimWorldLeague, STD, false)
+                    .unwrap_or_else(|| panic!("None {lat},{lon} {date}"));
+                let dhuhr = dt.times[2].1;
+                assert_eq!((dhuhr + Duration::hours(h as i64)).date_naive(), date, "{lat},{lon} {date}");
+                assert_eq!(dt.date, date);
+                if let Some(p) = prev {
+                    let diff = (dhuhr - p - Duration::hours(24)).num_seconds().abs();
+                    assert!(diff <= 120, "{lat},{lon} {date}: dhuhr step off by {diff}s");
+                }
+                prev = Some(dhuhr);
             }
         }
     }

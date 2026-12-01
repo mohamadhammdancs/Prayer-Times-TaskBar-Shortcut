@@ -38,6 +38,13 @@ pub struct PrayerTimes {
     parameters: Parameters,
 }
 
+/// PrayerBar patch: tomorrow's sunrise can be computed a whole day off when the
+/// solar transit crosses 00:00 UTC between today and tomorrow. The night is
+/// always in [0, 24h), so fold it.
+fn normalize_night(night: Duration) -> Duration {
+    Duration::seconds(night.num_seconds().rem_euclid(86_400))
+}
+
 impl PrayerTimes {
     pub fn new(date: NaiveDate, coordinates: Coordinates, parameters: Parameters) -> PrayerTimes {
         let prayer_date = date
@@ -52,6 +59,7 @@ impl PrayerTimes {
         let night = solar_time_tomorrow
             .sunrise
             .signed_duration_since(solar_time.sunset);
+        let night = normalize_night(night); // PrayerBar patch
 
         let final_fajr =
             PrayerTimes::calculate_fajr(parameters, solar_time, night, coordinates, prayer_date)
@@ -287,6 +295,7 @@ impl PrayerTimes {
         let night = solar_time_tomorrow
             .sunrise
             .signed_duration_since(solar_time.sunset);
+        let night = normalize_night(night); // PrayerBar patch
 
         let tomorrow_fajr =
             PrayerTimes::calculate_fajr(parameters, solar_time, night, coordinates, prayer_date);

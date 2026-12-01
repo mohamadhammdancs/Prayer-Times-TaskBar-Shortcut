@@ -25,7 +25,8 @@ installer, self-update from GitHub Releases, 22 languages, ~1 MB memory.
    override, plus Asr juristic method (Shafi'i/standard or Hanafi).
 6. **Works offline** — times are computed locally; no network needed after
    install except for update checks.
-7. Distributed as `PrayerBar-Setup-vX.Y.exe` on GitHub Releases, **built by
+7. Distributed as **both** a portable single-file `PrayerBar.exe` (run from
+   anywhere, self-replacing update) and `PrayerBar-Setup-vX.Y.exe`, on GitHub Releases, **built by
    GitHub Actions** (not uploaded from a personal PC), with `SHA256SUMS.txt`,
    and the app updates itself the way BatteryHub does.
 8. BatteryHub's languages **plus Arabic**, with right-to-left layout working.
@@ -180,6 +181,10 @@ is out of scope for v1 (SmartScreen warning expected; note it in README).
   and Run-key value so both apps run side by side.
 - Times are computed for the city and shown in the PC's local timezone; the
   city's own timezone should be stored with the city so a mismatch can warn.
+
+- Clicking the entry must not open anything battery-related; BatteryHub's
+  dashboard, rename, alerts and device menus are removed entirely (Hammdan:
+  "irrelevant for me").
 
 ## Left to the builder
 Exact module boundaries during the strip-down, how to trim the GeoNames file,

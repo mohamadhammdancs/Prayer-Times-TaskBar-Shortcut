@@ -16,7 +16,7 @@ name = "prayerbar"
 path = "src/bin/taskbar.rs"
 
 [dependencies]
-salah = "0.7.6"
+salah = { path = "vendor/salah" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dependencies.windows-future]

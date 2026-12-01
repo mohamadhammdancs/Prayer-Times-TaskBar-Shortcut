@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use salah::prelude::*;
+use salah::HighLatitudeRule;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Slot {
@@ -108,6 +109,8 @@ fn params_for(method: CalcMethod, asr: AsrMethod) -> Parameters {
         CalcMethod::Tehran => Method::Tehran.parameters(),
         CalcMethod::MoonsightingCommittee => Method::MoonsightingCommittee.parameters(),
     };
+    // Aladhan default: clamp Fajr/Isha to angle/60 of the night.
+    p.high_latitude_rule = HighLatitudeRule::TwilightAngle;
     p.adjustments = method_tuning(method);
     p.madhab = match asr {
         AsrMethod::Standard => Madhab::Shafi,
@@ -126,26 +129,6 @@ fn method_tuning(method: CalcMethod) -> TimeAdjustment {
     }
 }
 
-/// Rough solar declination (degrees) for a date; only used to decide whether a
-/// solar angle is reachable (salah panics when it is not).
-fn declination_deg(date: NaiveDate) -> f64 {
-    use chrono::Datelike;
-    let n = date.ordinal() as f64;
-    -23.44 * (2.0 * std::f64::consts::PI / 365.0 * (n + 10.0)).cos()
-}
-
-/// Does the sun get `angle` degrees below the horizon at `lat` on `date`
-/// (with a safety margin, so salah never sees an unreachable angle)?
-fn angle_reachable(angle: f64, lat: f64, date: NaiveDate) -> bool {
-    let (phi, delta) = (lat.to_radians(), declination_deg(date).to_radians());
-    let denom = phi.cos() * delta.cos();
-    if denom.abs() < 1e-6 {
-        return false;
-    }
-    let cos_h = ((-angle).to_radians().sin() - phi.sin() * delta.sin()) / denom;
-    cos_h.abs() < if angle <= 1.0 { 0.95 } else { 0.9 }
-}
-
 fn raw_times(lat: f64, lon: f64, date: NaiveDate, params: Parameters) -> Option<PrayerTimes> {
     PrayerSchedule::new()
         .on(date)
@@ -155,57 +138,71 @@ fn raw_times(lat: f64, lon: f64, date: NaiveDate, params: Parameters) -> Option<
         .ok()
 }
 
-/// Times for one day. Returns `None` where the sun does not rise/set (polar
-/// day or night). Where the Fajr/Isha twilight angle is never reached (high
-/// latitudes in summer) Fajr/Isha fall back to a fraction of the night
-/// (1/7 above 48 degrees, 1/2 otherwise).
+/// Times for one day, or `None` when they cannot be given sensibly:
+/// the sun does not rise/set (polar day or night), or the six times do not
+/// come out strictly increasing (extreme latitudes).
+///
+/// Where a Fajr/Isha twilight angle is never reached (high latitudes in
+/// summer) the angle-based high-latitude rule is used: Fajr = sunrise and
+/// Isha = sunset, moved by (angle / 60) of the night, based on the unadjusted
+/// sunrise/sunset; the method's own Fajr/Isha adjustments are added after.
 pub fn day_times(lat: f64, lon: f64, date: NaiveDate, method: CalcMethod, asr: AsrMethod, ramadan: bool) -> Option<DayTimes> {
-    let mut params = params_for(method, asr);
-    let days = [date, date.succ_opt()?, date.succ_opt()?.succ_opt()?];
-    let all = |angle: f64| days.iter().all(|d| angle_reachable(angle, lat, *d));
-    if !all(1.0) {
-        return None; // polar day/night: no sunrise or sunset
-    }
-    let fajr_fallback = !all(params.fajr_angle);
-    let isha_fallback = params.isha_interval == 0 && !all(params.isha_angle);
-    if fajr_fallback {
-        params.fajr_angle = 0.0;
-    }
-    if isha_fallback {
-        params.isha_angle = 0.0;
-    }
-    if params.maghrib_angle > 0.0 && !all(params.maghrib_angle) {
-        params.maghrib_angle = 0.0;
-    }
-    let t = raw_times(lat, lon, date, params)?;
+    let params = params_for(method, asr);
+    let with = |f: f64, i: f64, m: f64| {
+        let mut p = params;
+        p.fajr_angle = f;
+        p.isha_angle = i;
+        p.maghrib_angle = m;
+        p
+    };
+    let (f, i, m) = (params.fajr_angle, params.isha_angle, params.maghrib_angle);
+
+    let (t, fajr_fb, isha_fb) = match raw_times(lat, lon, date, params) {
+        Some(t) => (t, false, false),
+        None => {
+            // Which angle is unreachable? Probe with the others neutralised.
+            raw_times(lat, lon, date, with(0.0, 0.0, 0.0))?; // no sunrise/sunset: polar
+            let fajr_fb = raw_times(lat, lon, date, with(f, 0.0, 0.0)).is_none();
+            let isha_fb = raw_times(lat, lon, date, with(0.0, i, 0.0)).is_none();
+            let (fa, ia) = (if fajr_fb { 0.0 } else { f }, if isha_fb { 0.0 } else { i });
+            let t = raw_times(lat, lon, date, with(fa, ia, m)).or_else(|| raw_times(lat, lon, date, with(fa, ia, 0.0)))?;
+            (t, fajr_fb, isha_fb)
+        }
+    };
     let maghrib = t.time(Prayer::Maghrib);
     let sunrise = t.time(Prayer::Sunrise);
     let (mut fajr, mut isha) = (t.time(Prayer::Fajr), t.time(Prayer::Isha));
-    if fajr_fallback || isha_fallback {
-        let portion = if lat.abs() > 48.0 { 1.0 / 7.0 } else { 0.5 };
-        let night = raw_times(lat, lon, days[1], params)?.time(Prayer::Sunrise) - maghrib;
-        let part = Duration::seconds((night.num_seconds() as f64 * portion) as i64);
-        if fajr_fallback {
-            fajr = sunrise - part + Duration::minutes(params.time_adjustments(Prayer::Fajr));
+    if fajr_fb || isha_fb {
+        let mut bare = with(0.0, 0.0, 0.0);
+        bare.adjustments = TimeAdjustment::default();
+        bare.method_adjustments = TimeAdjustment::default();
+        let today = raw_times(lat, lon, date, bare)?;
+        let tomorrow = raw_times(lat, lon, date.succ_opt()?, bare)?;
+        let (sunrise0, sunset0) = (today.time(Prayer::Sunrise), today.time(Prayer::Maghrib));
+        let night = tomorrow.time(Prayer::Sunrise) - sunset0;
+        let part = |angle: f64| Duration::seconds((night.num_seconds() as f64 * angle / 60.0) as i64);
+        if fajr_fb {
+            fajr = sunrise0 - part(f) + Duration::minutes(params.time_adjustments(Prayer::Fajr));
         }
-        if isha_fallback {
-            isha = maghrib + part + Duration::minutes(params.time_adjustments(Prayer::Isha));
+        if isha_fb {
+            isha = sunset0 + part(i) + Duration::minutes(params.time_adjustments(Prayer::Isha));
         }
     }
     if ramadan && method == CalcMethod::UmmAlQura {
         isha = maghrib + Duration::minutes(120);
     }
-    Some(DayTimes {
-        date,
-        times: [
-            (Slot::Fajr, fajr),
-            (Slot::Sunrise, sunrise),
-            (Slot::Dhuhr, t.time(Prayer::Dhuhr)),
-            (Slot::Asr, t.time(Prayer::Asr)),
-            (Slot::Maghrib, maghrib),
-            (Slot::Isha, isha),
-        ],
-    })
+    let times = [
+        (Slot::Fajr, fajr),
+        (Slot::Sunrise, sunrise),
+        (Slot::Dhuhr, t.time(Prayer::Dhuhr)),
+        (Slot::Asr, t.time(Prayer::Asr)),
+        (Slot::Maghrib, maghrib),
+        (Slot::Isha, isha),
+    ];
+    if !times.windows(2).all(|w| w[0].1 < w[1].1) {
+        return None;
+    }
+    Some(DayTimes { date, times })
 }
 
 /// First slot strictly after `now`; past Isha it is tomorrow's Fajr.
@@ -339,13 +336,44 @@ mod tests {
     }
 
     #[test]
-    fn never_panics_across_latitudes_and_seasons() {
-        for lat in (-80..=80).step_by(4) {
-            for (m, dd) in [(3, 20), (6, 21), (9, 22), (12, 21)] {
-                for method in [CalcMethod::MuslimWorldLeague, CalcMethod::UmmAlQura, CalcMethod::Tehran, CalcMethod::Turkey] {
-                    let _ = day_times(lat as f64, 10.0, d(2026, m, dd), method, STD, false);
+    fn milan_mwl_june() {
+        check(45.4642, 9.19, d(2026, 6, 21), CalcMethod::MuslimWorldLeague, STD, false, 2, ["03:05", "05:35", "13:25", "17:35", "21:15", "23:37"]);
+    }
+    #[test]
+    fn london_mwl_may() {
+        check(51.5074, -0.1278, d(2026, 5, 8), CalcMethod::MuslimWorldLeague, STD, false, 1, ["02:42", "05:20", "12:57", "17:04", "20:35", "23:04"]);
+    }
+
+    const ALL_METHODS: [CalcMethod; 13] = [
+        CalcMethod::Jordan, CalcMethod::Dubai, CalcMethod::UmmAlQura, CalcMethod::Egyptian, CalcMethod::Karachi,
+        CalcMethod::Turkey, CalcMethod::MuslimWorldLeague, CalcMethod::NorthAmerica, CalcMethod::Kuwait,
+        CalcMethod::Qatar, CalcMethod::Singapore, CalcMethod::Tehran, CalcMethod::MoonsightingCommittee,
+    ];
+
+    /// Exhaustive: every day of 2026 x lat -89..89 step 0.5 x all methods x both madhabs.
+    /// Must never panic (panic=abort in release) and every Some must be strictly increasing.
+    #[test]
+    fn exhaustive_no_panic_and_ordered() {
+        let (mut some, mut none) = (0u64, 0u64);
+        for day in 0..365 {
+            let date = d(2026, 1, 1) + Duration::days(day);
+            for step in -178..=178 {
+                let lat = step as f64 * 0.5;
+                for m in ALL_METHODS {
+                    for a in [AsrMethod::Standard, AsrMethod::Hanafi] {
+                        match day_times(lat, 10.0, date, m, a, false) {
+                            Some(dt) => {
+                                some += 1;
+                                for w in dt.times.windows(2) {
+                                    assert!(w[0].1 < w[1].1, "{lat} {date} {m:?} {a:?}: {:?} !< {:?}", w[0], w[1]);
+                                }
+                            }
+                            None => none += 1,
+                        }
+                    }
                 }
             }
         }
+        eprintln!("exhaustive: {some} Some, {none} None");
     }
 }

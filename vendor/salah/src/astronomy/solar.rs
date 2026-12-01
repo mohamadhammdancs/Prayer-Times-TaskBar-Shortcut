@@ -1,4 +1,4 @@
-// PrayerBar: patched (no panic on unreachable solar angles; see SOLAR_FAILED).
+// PrayerBar: patched (no panic on unreachable solar angles; Asr uses the declination at Asr time).
 // Salah
 //
 // See LICENSE for more details.
@@ -168,6 +168,11 @@ impl SolarTime {
     }
 
     pub fn time_for_solar_angle(&self, angle: Angle, after_transit: bool) -> DateTime<Utc> {
+        let hours = self.hours_for_solar_angle(angle, after_transit);
+        SolarTime::setting_hour_or_flag(hours, &self.date)
+    }
+
+    fn hours_for_solar_angle(&self, angle: Angle, after_transit: bool) -> f64 {
         let hours = ops::corrected_hour_angle(
             self.approx_transit,
             angle,
@@ -182,16 +187,34 @@ impl SolarTime {
             self.next_solar.declination,
         );
 
-        SolarTime::setting_hour_or_flag(hours, &self.date)
+        hours
     }
 
+    /// PrayerBar patch: upstream took the declination at 0h UTC for the Asr
+    /// shadow angle, which put Asr up to ~4 min off the Aladhan reference in
+    /// London (more further north; the sign follows the season). Aladhan
+    /// (measured against its 2026 London/Sydney tables, and reproduced with the
+    /// PrayTimes formulas) takes that declination one day after the Asr time,
+    /// so do the same: estimate Asr once, then use the declination at
+    /// (Asr time + 1 day) for the shadow angle. Extrapolating the 3-point
+    /// declination interpolation to a factor < 2 is accurate to ~0.001 deg.
     pub fn afternoon(&self, shadow_length: f64) -> DateTime<Utc> {
-        let absolute_degrees = (self.observer.latitude - self.solar.declination.degrees).abs();
-        let tangent = Angle::new(absolute_degrees);
-        let inverse = shadow_length + tangent.radians().tan();
-        let angle = Angle::from_radians((1.0 / inverse).atan());
+        let angle_at = |day_fraction: f64| {
+            let declination = ops::interpolate(
+                self.solar.declination.degrees,
+                self.prev_solar.declination.degrees,
+                self.next_solar.declination.degrees,
+                day_fraction,
+            );
+            let absolute_degrees = (self.observer.latitude - declination).abs();
+            let tangent = Angle::new(absolute_degrees);
+            let inverse = shadow_length + tangent.radians().tan();
+            Angle::from_radians((1.0 / inverse).atan())
+        };
+        let first = self.hours_for_solar_angle(angle_at(self.approx_transit), true);
+        let fraction = if first.is_finite() { first / 24.0 } else { self.approx_transit };
 
-        self.time_for_solar_angle(angle, true)
+        self.time_for_solar_angle(angle_at(fraction + 1.0), true)
     }
 
     /// PrayerBar patch: instead of panicking when a solar angle is never reached

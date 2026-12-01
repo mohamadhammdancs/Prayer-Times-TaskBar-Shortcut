@@ -1,4 +1,5 @@
-// PrayerBar: patched (calculate() returns Err instead of panicking on unreachable solar angles).
+// PrayerBar: patched (calculate() returns Err instead of panicking on unreachable solar angles;
+// Moonsighting Committee Fajr/Isha are its seasonal twilight times, no 18 deg angle).
 // Salah
 //
 // See LICENSE for more details.
@@ -185,18 +186,18 @@ impl PrayerTimes {
         coordinates: Coordinates,
         prayer_date: DateTime<Utc>,
     ) -> DateTime<Utc> {
-        let mut fajr = solar_time.time_for_solar_angle(Angle::new(-parameters.fajr_angle), false);
-
-        // special case for moonsighting committee above latitude 55
-        if parameters.method == Method::MoonsightingCommittee && coordinates.latitude >= 55.0 {
-            let night_fraction = night.num_seconds() / 7;
-            fajr = solar_time
-                .sunrise
-                .checked_add_signed(Duration::seconds(-night_fraction))
-                .unwrap();
+        // PrayerBar patch: Moonsighting Committee Fajr is its seasonal twilight
+        // (`safe_fajr` below) itself, as on Aladhan (method 15), not 18 deg bounded
+        // by it (2026 London/Sydney/Edinburgh tables match within 1-2 min); the angle
+        // is never computed, so an unreachable 18 deg is no failure.
+        let mut fajr = if parameters.method == Method::MoonsightingCommittee {
+            DateTime::<Utc>::MIN_UTC
         } else {
-            // Nothing to do.
-        }
+            solar_time.time_for_solar_angle(Angle::new(-parameters.fajr_angle), false)
+        };
+
+        // PrayerBar patch: upstream's MC "above latitude 55: 1/7 of the night" case is
+        // removed; Aladhan method 15 uses the seasonal time there too (Edinburgh 2026).
 
         let safe_fajr = if parameters.method == Method::MoonsightingCommittee {
             let day_of_year = prayer_date.ordinal();
@@ -240,18 +241,14 @@ impl PrayerTimes {
                 .checked_add_signed(Duration::seconds((parameters.isha_interval * 60) as i64))
                 .unwrap();
         } else {
-            isha = solar_time.time_for_solar_angle(Angle::new(-parameters.isha_angle), true);
-
-            // special case for moonsighting committee above latitude 55
-            if parameters.method == Method::MoonsightingCommittee && coordinates.latitude >= 55.0 {
-                let night_fraction = night.num_seconds() / 7;
-                isha = solar_time
-                    .sunset
-                    .checked_add_signed(Duration::seconds(night_fraction))
-                    .unwrap();
+            // PrayerBar patch: see calculate_fajr (MC Isha = seasonal `safe_isha`).
+            isha = if parameters.method == Method::MoonsightingCommittee {
+                DateTime::<Utc>::MAX_UTC
             } else {
-                // Nothing to do.
-            }
+                solar_time.time_for_solar_angle(Angle::new(-parameters.isha_angle), true)
+            };
+
+            // PrayerBar patch: MC "above latitude 55" case removed (see calculate_fajr).
 
             let safe_isha = if parameters.method == Method::MoonsightingCommittee {
                 let day_of_year = prayer_date.ordinal();
@@ -483,15 +480,17 @@ mod tests {
 
         match result {
             Ok(schedule) => {
-                // fajr    = 2016-01-31 10:48:00 UTC
+                // PrayerBar: Fajr (seasonal, not 18 deg) and Asr now follow Aladhan
+                // method 15 (10:45 / 20:18; dhuhr/maghrib here include the preset +5/+3).
+                // fajr    = 2016-01-31 10:45:00 UTC
                 // sunrise = 2016-01-31 12:16:00 UTC
                 // dhuhr   = 2016-01-31 17:33:00 UTC
-                // asr     = 2016-01-31 20:20:00 UTC
+                // asr     = 2016-01-31 20:18:00 UTC
                 // maghrib = 2016-01-31 22:43:00 UTC
                 // isha    = 2016-02-01 00:05:00 UTC
                 assert_eq!(
                     schedule.time(Prayer::Fajr).format("%-l:%M %p").to_string(),
-                    "10:48 AM"
+                    "10:45 AM"
                 );
                 assert_eq!(
                     schedule
@@ -506,7 +505,7 @@ mod tests {
                 );
                 assert_eq!(
                     schedule.time(Prayer::Asr).format("%-l:%M %p").to_string(),
-                    "8:20 PM"
+                    "8:18 PM"
                 );
                 assert_eq!(
                     schedule
@@ -538,10 +537,11 @@ mod tests {
 
         match result {
             Ok(schedule) => {
+                // PrayerBar: Asr now follows Aladhan method 15, school 1 (12:33).
                 // fajr    = 2016-01-01 06:34:00 UTC
                 // sunrise = 2016-01-01 08:19:00 UTC
                 // dhuhr   = 2016-01-01 11:25:00 UTC
-                // asr     = 2016-01-01 12:36:00 UTC
+                // asr     = 2016-01-01 12:33:00 UTC
                 // maghrib = 2016-01-01 14:25:00 UTC
                 // isha    = 2016-01-01 16:02:00 UTC
                 assert_eq!(
@@ -561,7 +561,7 @@ mod tests {
                 );
                 assert_eq!(
                     schedule.time(Prayer::Asr).format("%-l:%M %p").to_string(),
-                    "12:36 PM"
+                    "12:33 PM"
                 );
                 assert_eq!(
                     schedule

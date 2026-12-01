@@ -1,4 +1,4 @@
-// PrayerBar: patched (HighLatitudeRule exported).
+// PrayerBar: patched (HighLatitudeRule exported; Jakarta test Asr updated for the Asr patch).
 // Salah
 //
 // See LICENSE for more details.
@@ -281,7 +281,8 @@ mod tests {
                 assert_eq!(wib_fajr.format("%-l:%M %p").to_string(), "4:15 AM");
                 assert_eq!(wib_sunrise.format("%-l:%M %p").to_string(), "5:45 AM");
                 assert_eq!(wib_dhuhr.format("%-l:%M %p").to_string(), "12:03 PM");
-                assert_eq!(wib_asr.format("%-l:%M %p").to_string(), "3:28 PM");
+                // PrayerBar: Asr follows Aladhan now (declination at Asr + 1 day); 1 min earlier here.
+                assert_eq!(wib_asr.format("%-l:%M %p").to_string(), "3:27 PM");
                 assert_eq!(wib_maghrib.format("%-l:%M %p").to_string(), "6:16 PM");
                 assert_eq!(wib_isha.format("%-l:%M %p").to_string(), "7:31 PM");
             }

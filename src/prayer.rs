@@ -125,6 +125,9 @@ fn method_tuning(method: CalcMethod) -> TimeAdjustment {
         // salah's Dubai preset bakes in sunrise -3 and asr +3; the Aladhan reference
         // (Dec 2 and May 31) wants neither (summer Asr was 4 min late), so cancel both.
         CalcMethod::Dubai => Adjustment::new().sunrise(3).asr(-3).done(),
+        // salah's MC preset adds dhuhr +5 and maghrib +3; Aladhan method 15 has
+        // neither (2026 London and Sydney tables were exactly 5 / 3 min apart).
+        CalcMethod::MoonsightingCommittee => Adjustment::new().dhuhr(-5).maghrib(-3).done(),
         _ => TimeAdjustment::default(),
     }
 }
@@ -162,6 +165,8 @@ fn raw_times(lat: f64, lon: f64, date: NaiveDate, params: Parameters) -> Result<
 /// summer) the angle-based high-latitude rule is used: Fajr = sunrise and
 /// Isha = sunset, moved by (angle / 60) of the night, based on the unadjusted
 /// sunrise/sunset; the method's own Fajr/Isha adjustments are added after.
+/// Moonsighting Committee never needs this: its Fajr/Isha are its own seasonal
+/// twilight times (vendored salah patch), which exist at every latitude with a sunrise.
 pub fn day_times(lat: f64, lon: f64, date: NaiveDate, utc_offset_minutes: i32, method: CalcMethod, asr: AsrMethod, ramadan: bool) -> Option<DayTimes> {
     // salah works on UTC dates and returns one transit per UTC date. Near the
     // antimeridian (transit close to 00:00 UTC) that mislabels days: the local day
@@ -479,6 +484,65 @@ mod tests {
     #[test]
     fn apia_samoa_local_day() {
         check(-13.8333, -171.75, d(2026, 10, 15), CalcMethod::MuslimWorldLeague, STD, false, 13, ["04:48", "06:01", "12:13", "15:25", "18:25", "19:33"]);
+    }
+
+    // Moonsighting Committee (Aladhan method 15). In London's summer 18 deg is never
+    // reached; MC must then use its own seasonal twilight, not the angle/60 rule.
+    const LONDON: (f64, f64) = (51.5074, -0.1278);
+    #[test]
+    fn london_moonsighting_june() {
+        check(LONDON.0, LONDON.1, d(2026, 6, 21), CalcMethod::MoonsightingCommittee, STD, false, 1, ["02:43", "04:43", "13:02", "17:25", "21:22", "22:42"]);
+    }
+    #[test]
+    fn london_moonsighting_may() {
+        check(LONDON.0, LONDON.1, d(2026, 5, 22), CalcMethod::MoonsightingCommittee, STD, false, 1, ["03:09", "04:59", "12:57", "17:13", "20:56", "22:07"]);
+    }
+    #[test]
+    fn sydney_moonsighting_october() {
+        // Southern hemisphere after late June: salah's days_since_solstice used to overflow.
+        check(-33.8688, 151.2093, d(2026, 10, 15), CalcMethod::MoonsightingCommittee, STD, false, 11, ["04:43", "06:14", "12:41", "16:17", "19:08", "20:21"]);
+    }
+
+    #[test]
+    fn edinburgh_moonsighting_above_55() {
+        // lat >= 55: salah's MC 1/7-of-night branch. Aladhan method 15, times in UTC.
+        let (lat, lon) = (55.9533, -3.1883);
+        let m = CalcMethod::MoonsightingCommittee;
+        check(lat, lon, d(2026, 6, 21), m, STD, false, 0, ["01:22", "03:26", "12:15", "16:47", "21:03", "22:24"]);
+        check(lat, lon, d(2026, 12, 15), m, STD, false, 0, ["06:55", "08:38", "12:08", "13:26", "15:38", "17:17"]);
+        check(lat, lon, d(2026, 3, 21), m, STD, false, 0, ["04:38", "06:13", "12:20", "15:32", "18:28", "19:45"]);
+    }
+
+    /// Consecutive-day Fajr and Isha (compared in UTC, so DST days do not count)
+    /// move by at most `max_min` minutes, from `from` for `days` days.
+    fn assert_mc_continuity(lat: f64, lon: f64, off_min: i32, from: NaiveDate, days: i64, max_min: i64) {
+        let mut prev: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
+        for day in 0..days {
+            let date = from + Duration::days(day);
+            let dt = day_times(lat, lon, date, off_min, CalcMethod::MoonsightingCommittee, STD, false)
+                .unwrap_or_else(|| panic!("None {lat},{lon} {date}"));
+            let (fajr, isha) = (dt.times[0].1, dt.times[5].1);
+            if let Some((pf, pi)) = prev {
+                for (name, now, before) in [("Fajr", fajr, pf), ("Isha", isha, pi)] {
+                    let step = (now - before - Duration::hours(24)).num_seconds().abs();
+                    assert!(step <= max_min * 60, "{lat},{lon} {date} {name}: step {step}s ({before} -> {now})");
+                }
+            }
+            prev = Some((fajr, isha));
+        }
+    }
+
+    #[test]
+    fn london_moonsighting_continuity_2026() {
+        assert_mc_continuity(LONDON.0, LONDON.1, 0, d(2026, 1, 1), 365, 10);
+    }
+
+    #[test]
+    fn southern_moonsighting_continuity_across_new_year() {
+        // Sydney, Nuku'alofa, Chatham (+13:45): Dec 2025 through Jan 2027, incl. both Jan 1 steps.
+        for (lat, lon, off) in [(-33.8688, 151.2093, 11 * 60), (-21.1394, -175.2018, 13 * 60), (-43.9535, -176.5597, 13 * 60 + 45)] {
+            assert_mc_continuity(lat, lon, off, d(2025, 12, 1), 427, 10);
+        }
     }
 
     /// Dhuhr stays on the requested local day and advances ~24 h per day across the date line.

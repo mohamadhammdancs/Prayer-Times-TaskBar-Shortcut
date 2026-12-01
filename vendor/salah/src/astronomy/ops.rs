@@ -1,4 +1,4 @@
-// PrayerBar: patched (days_since_solstice cannot underflow in debug).
+// PrayerBar: patched (days_since_solstice: no debug underflow; southern branch wraps).
 // Salah
 //
 // See LICENSE for more details.
@@ -444,8 +444,15 @@ pub fn days_since_solstice(day_of_year: u32, year: u32, latitude: f64) -> u32 {
         }
     } else {
         let southern_offset = if is_leap_year(year) { 173 } else { 172 };
-        // PrayerBar patch: reordered so it cannot underflow in debug builds (same result).
-        (day_of_year + days_in_year) - southern_offset
+        // PrayerBar patch: reordered so it cannot underflow in debug builds, and
+        // wrapped like the northern branch (upstream returned >= days_in_year from
+        // late June on, so twilight_adjustments extrapolated).
+        let lapsed_days = (day_of_year + days_in_year) - southern_offset;
+        if lapsed_days >= days_in_year {
+            lapsed_days - days_in_year
+        } else {
+            lapsed_days
+        }
     }
 }
 

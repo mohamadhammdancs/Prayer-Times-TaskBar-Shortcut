@@ -13,6 +13,11 @@ Why BatteryHub as the base: it already solves the hard Windows part —
 a light widget embedded in the Windows 11 taskbar, a hover card, a small
 installer, self-update from GitHub Releases, 22 languages, ~1 MB memory.
 
+## Scope in one line (Hammdan, 2026-12-02)
+"Pretty simple, just prayer times": **taskbar = next prayer + countdown;
+hover = popup with all of today's prayers; click = settings window, configs
+only.** Nothing else. Must run side by side with an installed BatteryHub.
+
 ## Goals
 
 1. Taskbar widget shows the **next prayer and countdown**, e.g. `Asr · 1:12`.
@@ -29,7 +34,11 @@ installer, self-update from GitHub Releases, 22 languages, ~1 MB memory.
    anywhere, self-replacing update) and `PrayerBar-Setup-vX.Y.exe`, on GitHub Releases, **built by
    GitHub Actions** (not uploaded from a personal PC), with `SHA256SUMS.txt`,
    and the app updates itself the way BatteryHub does.
-8. BatteryHub's languages **plus Arabic**, with right-to-left layout working.
+8. *(Claude's call, trimmed for simplicity)* **English and Arabic only**,
+   with right-to-left layout working. BatteryHub's other 21 language files
+   are dropped.
+9. **Clicking the entry opens the settings window** (the "dashboard"):
+   configs only — no timetable, history or charts.
 
 ## Non-goals (for v1)
 

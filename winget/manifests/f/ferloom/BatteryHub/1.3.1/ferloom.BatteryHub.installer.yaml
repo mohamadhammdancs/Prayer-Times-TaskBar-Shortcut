@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+PackageIdentifier: ferloom.PrayerBar
+PackageVersion: 1.3.1
+InstallerType: exe
+Scope: user
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+InstallerSwitches:
+  Silent: /install /S
+  SilentWithProgress: /install /S
+  Upgrade: /update
+UpgradeBehavior: install
+ProductCode: PrayerBar
+AppsAndFeaturesEntries:
+- DisplayName: PrayerBar
+  Publisher: ferloom
+  ProductCode: PrayerBar
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/OWNER/PrayerBar/releases/download/v1.3.1/PrayerBar-Setup-v1.3.1.exe
+  InstallerSha256: 350F07DA8B73F70A3F4C56B6221634AAD300766F868249E948B4801F528AE01B
+ManifestType: installer
+ManifestVersion: 1.28.0

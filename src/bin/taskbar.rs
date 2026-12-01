@@ -395,7 +395,7 @@ const _: () = assert!(
 pub const MAIN_CLASS: windows::core::PCWSTR = w!("PrayerBar.Main");
 const STRIP_CLASS: windows::core::PCWSTR = w!("PrayerBar.Strip");
 const SETTINGS_KEY: &str = prayerbar::install::TASKBAR.settings_key;
-/// Folder name of this edition's data (%LOCALAPPDATA%\PrayerBar\Taskbar).
+/// Folder name of this edition's data (%LOCALAPPDATA%\PrayerBar).
 const EDITION: &str = prayerbar::install::TASKBAR.short;
 
 /// BH_PROFILE (measurements only): time spent on the hover card, written to the debug log

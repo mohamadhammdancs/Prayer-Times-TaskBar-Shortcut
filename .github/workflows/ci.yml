@@ -1,4 +1,4 @@
-# Builds and tests BatteryHub on every push and pull request (Windows, MSVC toolchain).
+# Builds and tests PrayerBar on every push and pull request (Windows, MSVC toolchain).
 # The setup is built with the freshly built program embedded and uploaded as an artifact.
 name: CI
 
@@ -42,5 +42,5 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: BatteryHub-Taskbar-Setup
-          path: installer/target/release/BatteryHub-Taskbar-Setup.exe
+          name: PrayerBar-Setup
+          path: installer/target/release/PrayerBar-Setup.exe

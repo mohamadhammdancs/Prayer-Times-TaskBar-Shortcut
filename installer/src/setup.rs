@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn settings_apps_entry_values() {
         let t = inst::TASKBAR;
-        let dir = PathBuf::from(r"C:\Users\u\AppData\Local\Programs\PrayerBar\Taskbar");
+        let dir = PathBuf::from(r"C:\Users\u\AppData\Local\Programs\PrayerBar");
         let v = apps_values(&t, &dir, &dir.join(t.exe), &dir.join(SETUP_COPY), "1.6", "20261124");
         let get = |n: &str| v.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()).unwrap();
         assert_eq!(get("DisplayName"), "PrayerBar");

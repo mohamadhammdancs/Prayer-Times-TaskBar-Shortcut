@@ -71,9 +71,9 @@ impl Edition {
         let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
         PathBuf::from(base).join("Programs").join(PRODUCT)
     }
-    /// %LOCALAPPDATA%\Programs\PrayerBar\Taskbar
+    /// %LOCALAPPDATA%\Programs\PrayerBar
     pub fn default_dir(&self) -> PathBuf {
-        Self::root_dir().join(self.short)
+        Self::root_dir()
     }
     pub fn start_menu_folder() -> PathBuf {
         known_folder(&FOLDERID_Programs).join(PRODUCT)

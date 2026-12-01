@@ -5,7 +5,7 @@
 // Copyright (c) 2019-2022 Farhan Ahmed. All rights reserved.
 //
 
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 
 use crate::astronomy::ops;
 use crate::astronomy::unit::Stride;
@@ -95,8 +95,10 @@ pub struct SolarTime {
 }
 
 thread_local! {
-    /// PrayerBar patch: set when a solar-angle time could not be computed.
-    pub(crate) static SOLAR_FAILED: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// PrayerBar patch: set when the sun never reaches a requested angle.
+    pub(crate) static SOLAR_ANGLE_UNREACHABLE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// PrayerBar patch: set on any other failure of a solar time computation.
+    pub(crate) static SOLAR_OTHER_FAILURE: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 impl SolarTime {
@@ -194,52 +196,51 @@ impl SolarTime {
 
     /// PrayerBar patch: instead of panicking when a solar angle is never reached
     /// (or a time is out of range), record the failure and return a placeholder.
-    /// `PrayerSchedule::calculate` turns the flag into an `Err`.
+    /// `PrayerSchedule::calculate` turns the flags into an `Err`.
     fn setting_hour_or_flag(value: f64, date: &DateTime<Utc>) -> DateTime<Utc> {
+        if !value.is_finite() {
+            // NaN/inf: the sun never reaches this angle on this day.
+            SOLAR_ANGLE_UNREACHABLE.with(|f| f.set(true));
+            return *date;
+        }
         match SolarTime::setting_hour(value, date) {
             Some(t) => t,
             None => {
-                SOLAR_FAILED.with(|f| f.set(true));
+                SOLAR_OTHER_FAILURE.with(|f| f.set(true));
                 *date
             }
         }
     }
 
+    /// PrayerBar patch: the time is built as midnight + hours + rounded minutes
+    /// (a Duration), so a rounded-up 60th minute (e.g. 23:59:40) can never fail.
     fn setting_hour(value: f64, date: &DateTime<Utc>) -> Option<DateTime<Utc>> {
-        if value.is_normal() {
-            let calculated_hours = value.floor();
-            let calculated_minutes = ((value - calculated_hours) * 60.0).floor();
-            let calculated_seconds =
-                ((value - (calculated_hours + calculated_minutes / 60.0)) * 60.0 * 60.0).floor();
-
-            let (adjusted_hour, adjusted_date) =
-                SolarTime::hour_adjustment(calculated_hours, &date);
-
-            // Round to the nearest minute
-            let adjusted_mins = (calculated_minutes + calculated_seconds / 60.0).round() as u32;
-            let adjusted_secs: u32 = 0;
-
-            let (hour, mins, secs) = if adjusted_mins > 59 {
-                (adjusted_hour + 1, 0, adjusted_secs)
-            } else {
-                (adjusted_hour, adjusted_mins, adjusted_secs)
-            };
-
-            let adjusted = Utc
-                .with_ymd_and_hms(
-                    adjusted_date.year(),
-                    adjusted_date.month(),
-                    adjusted_date.day(),
-                    hour,
-                    mins,
-                    secs,
-                )
-                .single();
-
-            adjusted
-        } else {
-            None
+        if !value.is_finite() {
+            return None;
         }
+        let calculated_hours = value.floor();
+        let calculated_minutes = ((value - calculated_hours) * 60.0).floor();
+        let calculated_seconds =
+            ((value - (calculated_hours + calculated_minutes / 60.0)) * 60.0 * 60.0).floor();
+
+        let (adjusted_hour, adjusted_date) = SolarTime::hour_adjustment(calculated_hours, &date);
+
+        // Round to the nearest minute
+        let adjusted_mins = (calculated_minutes + calculated_seconds / 60.0).round() as i64;
+
+        let midnight = Utc
+            .with_ymd_and_hms(
+                adjusted_date.year(),
+                adjusted_date.month(),
+                adjusted_date.day(),
+                0,
+                0,
+                0,
+            )
+            .single()?;
+        midnight
+            .checked_add_signed(Duration::hours(adjusted_hour as i64))?
+            .checked_add_signed(Duration::minutes(adjusted_mins))
     }
 
     fn hour_adjustment(calculated_hours: f64, date: &DateTime<Utc>) -> (u32, DateTime<Utc>) {

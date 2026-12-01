@@ -122,20 +122,36 @@ fn params_for(method: CalcMethod, asr: AsrMethod) -> Parameters {
 /// Per-method minute corrections applied on top of the salah preset.
 fn method_tuning(method: CalcMethod) -> TimeAdjustment {
     match method {
-        // salah's Dubai preset puts Sunrise 3 min before the reference table
-        // (it bakes in a -3 sunrise offset); cancel it.
-        CalcMethod::Dubai => Adjustment::new().sunrise(3).done(),
+        // salah's Dubai preset bakes in sunrise -3 and asr +3; the Aladhan reference
+        // (Dec 2 and May 31) wants neither (summer Asr was 4 min late), so cancel both.
+        CalcMethod::Dubai => Adjustment::new().sunrise(3).asr(-3).done(),
         _ => TimeAdjustment::default(),
     }
 }
 
-fn raw_times(lat: f64, lon: f64, date: NaiveDate, params: Parameters) -> Option<PrayerTimes> {
+/// Why salah could not produce times.
+enum Fail {
+    /// A sun angle is never reached (twilight angle, or sunrise/sunset in polar regions).
+    Angle,
+    /// Anything else: must never trigger the high-latitude fallback.
+    Other,
+}
+
+fn raw_times(lat: f64, lon: f64, date: NaiveDate, params: Parameters) -> Result<PrayerTimes, Fail> {
     PrayerSchedule::new()
         .on(date)
         .for_location(Coordinates::new(lat, lon))
         .with_configuration(params)
         .calculate()
-        .ok()
+        .map_err(|e| {
+            if e.starts_with("ANGLE") {
+                Fail::Angle
+            } else {
+                #[cfg(debug_assertions)]
+                eprintln!("prayer: non-angle failure at {lat},{lon} {date}: {e}");
+                Fail::Other
+            }
+        })
 }
 
 /// Times for one day, or `None` when they cannot be given sensibly:
@@ -147,6 +163,20 @@ fn raw_times(lat: f64, lon: f64, date: NaiveDate, params: Parameters) -> Option<
 /// Isha = sunset, moved by (angle / 60) of the night, based on the unadjusted
 /// sunrise/sunset; the method's own Fajr/Isha adjustments are added after.
 pub fn day_times(lat: f64, lon: f64, date: NaiveDate, method: CalcMethod, asr: AsrMethod, ramadan: bool) -> Option<DayTimes> {
+    day_times_at(lat, lon, date, method, asr, ramadan).or_else(|| {
+        // salah mis-wraps hours on the rare day the solar transit lands within a
+        // minute of 00:00 UTC (only near the antimeridian). Retry 0.1 deg away and
+        // shift back by the equivalent 24 s; a genuine None (polar) stays None.
+        let d = if lon > 0.0 { -0.1 } else { 0.1 };
+        let mut dt = day_times_at(lat, lon + d, date, method, asr, ramadan)?;
+        for (_, t) in dt.times.iter_mut() {
+            *t += Duration::seconds((d * 240.0) as i64);
+        }
+        Some(dt)
+    })
+}
+
+fn day_times_at(lat: f64, lon: f64, date: NaiveDate, method: CalcMethod, asr: AsrMethod, ramadan: bool) -> Option<DayTimes> {
     let params = params_for(method, asr);
     let with = |f: f64, i: f64, m: f64| {
         let mut p = params;
@@ -157,15 +187,25 @@ pub fn day_times(lat: f64, lon: f64, date: NaiveDate, method: CalcMethod, asr: A
     };
     let (f, i, m) = (params.fajr_angle, params.isha_angle, params.maghrib_angle);
 
+    // `Other` failures (never an unreachable angle) give None, never the fallback.
     let (t, fajr_fb, isha_fb) = match raw_times(lat, lon, date, params) {
-        Some(t) => (t, false, false),
-        None => {
+        Ok(t) => (t, false, false),
+        Err(Fail::Other) => return None,
+        Err(Fail::Angle) => {
             // Which angle is unreachable? Probe with the others neutralised.
-            raw_times(lat, lon, date, with(0.0, 0.0, 0.0))?; // no sunrise/sunset: polar
-            let fajr_fb = raw_times(lat, lon, date, with(f, 0.0, 0.0)).is_none();
-            let isha_fb = raw_times(lat, lon, date, with(0.0, i, 0.0)).is_none();
+            raw_times(lat, lon, date, with(0.0, 0.0, 0.0)).ok()?; // else polar: no sunrise/sunset
+            let fajr_fb = match raw_times(lat, lon, date, with(f, 0.0, 0.0)) {
+                Ok(_) => false,
+                Err(Fail::Angle) => true,
+                Err(Fail::Other) => return None,
+            };
+            let isha_fb = match raw_times(lat, lon, date, with(0.0, i, 0.0)) {
+                Ok(_) => false,
+                Err(Fail::Angle) => true,
+                Err(Fail::Other) => return None,
+            };
             let (fa, ia) = (if fajr_fb { 0.0 } else { f }, if isha_fb { 0.0 } else { i });
-            let t = raw_times(lat, lon, date, with(fa, ia, m)).or_else(|| raw_times(lat, lon, date, with(fa, ia, 0.0)))?;
+            let t = raw_times(lat, lon, date, with(fa, ia, m)).or_else(|_| raw_times(lat, lon, date, with(fa, ia, 0.0))).ok()?;
             (t, fajr_fb, isha_fb)
         }
     };
@@ -176,8 +216,8 @@ pub fn day_times(lat: f64, lon: f64, date: NaiveDate, method: CalcMethod, asr: A
         let mut bare = with(0.0, 0.0, 0.0);
         bare.adjustments = TimeAdjustment::default();
         bare.method_adjustments = TimeAdjustment::default();
-        let today = raw_times(lat, lon, date, bare)?;
-        let tomorrow = raw_times(lat, lon, date.succ_opt()?, bare)?;
+        let today = raw_times(lat, lon, date, bare).ok()?;
+        let tomorrow = raw_times(lat, lon, date.succ_opt()?, bare).ok()?;
         let (sunrise0, sunset0) = (today.time(Prayer::Sunrise), today.time(Prayer::Maghrib));
         let night = tomorrow.time(Prayer::Sunrise) - sunset0;
         let part = |angle: f64| Duration::seconds((night.num_seconds() as f64 * angle / 60.0) as i64);
@@ -375,5 +415,46 @@ mod tests {
             }
         }
         eprintln!("exhaustive: {some} Some, {none} None");
+    }
+
+    #[test]
+    fn dubai_may31_regression() {
+        // Fajr used to come out 96 min early (24:00 rollover bug in salah).
+        check(25.2048, 55.2708, d(2026, 5, 31), CalcMethod::Dubai, STD, false, 4, ["04:00", "05:29", "12:20", "15:40", "19:07", "20:33"]);
+    }
+
+    // New York, method 2 (ISNA): days where a time lands at ~24:00 UTC.
+    const NY: (f64, f64) = (40.7128, -74.006);
+    #[test]
+    fn new_york_isha_at_midnight_utc_winter() {
+        check(NY.0, NY.1, d(2026, 2, 27), CalcMethod::NorthAmerica, STD, false, -5, ["05:18", "06:33", "12:09", "15:15", "17:45", "19:00"]);
+    }
+    #[test]
+    fn new_york_isha_at_midnight_utc_september() {
+        check(NY.0, NY.1, d(2026, 9, 26), CalcMethod::NorthAmerica, STD, false, -4, ["05:32", "06:48", "12:47", "16:10", "18:46", "20:01"]);
+    }
+    #[test]
+    fn new_york_maghrib_at_midnight_utc_may() {
+        check(NY.0, NY.1, d(2026, 5, 8), CalcMethod::NorthAmerica, STD, false, -4, ["04:18", "05:46", "12:53", "16:46", "19:59", "21:27"]);
+    }
+
+    /// Longitudes every 15 deg, |lat| <= 45, every day of 2026, every method:
+    /// always Some and strictly increasing (catches the 24:00 UTC rollover class of bugs).
+    #[test]
+    fn longitude_sweep_always_some_and_ordered() {
+        for day in 0..365 {
+            let date = d(2026, 1, 1) + Duration::days(day);
+            for lon in (-180..=165).step_by(15) {
+                for lat in (-45..=45).step_by(5) {
+                    for m in ALL_METHODS {
+                        let dt = day_times(lat as f64, lon as f64, date, m, STD, false)
+                            .unwrap_or_else(|| panic!("None at {lat},{lon} {date} {m:?}"));
+                        for w in dt.times.windows(2) {
+                            assert!(w[0].1 < w[1].1, "{lat},{lon} {date} {m:?}: {:?} !< {:?}", w[0], w[1]);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,3 +1,4 @@
+// PrayerBar: patched (days_since_solstice cannot underflow in debug).
 // Salah
 //
 // See LICENSE for more details.
@@ -443,7 +444,8 @@ pub fn days_since_solstice(day_of_year: u32, year: u32, latitude: f64) -> u32 {
         }
     } else {
         let southern_offset = if is_leap_year(year) { 173 } else { 172 };
-        (day_of_year - southern_offset) + days_in_year
+        // PrayerBar patch: reordered so it cannot underflow in debug builds (same result).
+        (day_of_year + days_in_year) - southern_offset
     }
 }
 

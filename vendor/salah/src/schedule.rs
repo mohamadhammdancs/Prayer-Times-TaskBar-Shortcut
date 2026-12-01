@@ -341,14 +341,19 @@ impl PrayerSchedule {
 
     pub fn calculate(&self) -> Result<PrayerTimes, String> {
         if self.date.is_some() && self.coordinates.is_some() && self.params.is_some() {
-            crate::astronomy::solar::SOLAR_FAILED.with(|f| f.set(false));
+            crate::astronomy::solar::SOLAR_ANGLE_UNREACHABLE.with(|f| f.set(false));
+            crate::astronomy::solar::SOLAR_OTHER_FAILURE.with(|f| f.set(false));
             let times = PrayerTimes::new(
                 self.date.unwrap(),
                 self.coordinates.unwrap(),
                 self.params.unwrap(),
             );
-            if crate::astronomy::solar::SOLAR_FAILED.with(|f| f.replace(false)) {
-                Err(String::from("A solar angle is never reached at this location and date."))
+            let other = crate::astronomy::solar::SOLAR_OTHER_FAILURE.with(|f| f.replace(false));
+            let angle = crate::astronomy::solar::SOLAR_ANGLE_UNREACHABLE.with(|f| f.replace(false));
+            if other {
+                Err(String::from("OTHER: a solar time could not be computed."))
+            } else if angle {
+                Err(String::from("ANGLE: a solar angle is never reached at this location and date."))
             } else {
                 Ok(times)
             }

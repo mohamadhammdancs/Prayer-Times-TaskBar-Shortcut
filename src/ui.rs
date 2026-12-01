@@ -1,4 +1,4 @@
-//! Win32 / GDI helpers (fonts, colours, background polling, autostart).
+//! Win32 / GDI helpers (fonts, colours, autostart, menus).
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, SIZE, WPARAM};
@@ -11,7 +11,6 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegG
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 use windows::core::{HSTRING, PCWSTR};
 
-use crate::device::DeviceStatus;
 use crate::util;
 
 /// Windows "apps / taskbar use light theme" setting.
@@ -46,59 +45,6 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 
 pub fn split(c: COLORREF) -> (u8, u8, u8) {
     (c.0 as u8, (c.0 >> 8) as u8, (c.0 >> 16) as u8)
-}
-
-/// Green lightning bolt: the device is charging.
-pub fn charging_color(light: bool) -> COLORREF {
-    if light { rgb(16, 124, 16) } else { rgb(108, 203, 95) }
-}
-
-/// Blue lightning bolt: charged to 100% while still on power.
-pub fn full_color(light: bool) -> COLORREF {
-    if light { rgb(0, 120, 212) } else { rgb(96, 205, 255) }
-}
-
-/// Red: at or below the device's warning level.
-pub fn low_color(light: bool) -> COLORREF {
-    if light { rgb(196, 30, 40) } else { rgb(255, 90, 90) }
-}
-
-/// "Colour by level": red, the caution yellow of Windows (darker on a light taskbar, to stay
-/// readable) or the charging green.
-pub fn band_color(b: crate::settings::LevelBand, light: bool) -> COLORREF {
-    use crate::settings::LevelBand::*;
-    match b {
-        Low => low_color(light),
-        Mid if light => rgb(157, 93, 0),
-        Mid => rgb(252, 225, 0),
-        High => charging_color(light),
-    }
-}
-
-/// Bolt colour for a device on power, None when it runs on battery.
-pub fn bolt_color(s: &DeviceStatus, light: bool) -> Option<COLORREF> {
-    if s.is_full() {
-        Some(full_color(light))
-    } else if s.is_charging() {
-        Some(charging_color(light))
-    } else {
-        None
-    }
-}
-
-/// Colour of a battery level: red when low (per-device `threshold`), green while charging, blue
-/// when full, grey when asleep, otherwise `normal`.
-pub fn level_color(s: &DeviceStatus, light: bool, normal: COLORREF, threshold: i32) -> COLORREF {
-    if s.asleep || !s.connected {
-        return if light { rgb(140, 140, 140) } else { rgb(130, 130, 130) };
-    }
-    if let Some(c) = bolt_color(s, light) {
-        return c;
-    }
-    if crate::settings::is_low(s, threshold) {
-        return low_color(light);
-    }
-    normal
 }
 
 pub fn font(height: i32, weight: i32, face: &str) -> HFONT {
@@ -256,18 +202,6 @@ pub fn set_tooltip_theme(tip: HWND, dark: bool) {
     }
 }
 
-// ---- background polling ------------------------------------------------------------------------
-
-/// Runs a device poll on a worker thread and posts a result ticket.
-pub fn poll_async(hwnd: HWND, msg: u32, rescan: bool) {
-    crate::window_results::spawn(hwnd, msg, move || crate::device::poll_devices(rescan));
-}
-
-/// Runs a custom battery read on a worker thread and posts a result ticket.
-pub fn run_async(hwnd: HWND, msg: u32, read: impl FnOnce() -> Vec<DeviceStatus> + Send + 'static) {
-    crate::window_results::spawn(hwnd, msg, read);
-}
-
 // ---- autostart ---------------------------------------------------------------------------------
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -306,69 +240,16 @@ pub fn fill_wide<const N: usize>(dst: &mut [u16; N], s: &str) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dev(percent: i32, charging: bool, full: bool) -> DeviceStatus {
-        DeviceStatus { percent, charging, full, ..Default::default() }
-    }
-
-    #[test]
-    fn band_colours() {
-        use crate::settings::LevelBand::*;
-        assert_eq!(band_color(Low, false), low_color(false));
-        assert_eq!(band_color(Low, true), low_color(true));
-        assert_eq!(band_color(High, false), charging_color(false));
-        assert_eq!(band_color(High, true), charging_color(true));
-        assert_eq!(band_color(Mid, false), rgb(252, 225, 0));
-        assert_eq!(band_color(Mid, true), rgb(157, 93, 0));
-    }
-
-    #[test]
-    fn bolt_is_green_while_charging_and_blue_when_full() {
-        for light in [false, true] {
-            assert_eq!(bolt_color(&dev(40, true, false), light), Some(charging_color(light)));
-            assert_eq!(bolt_color(&dev(99, true, false), light), Some(charging_color(light)));
-            assert_eq!(bolt_color(&dev(100, true, false), light), Some(full_color(light)));
-            assert_eq!(bolt_color(&dev(100, true, true), light), Some(full_color(light)));
-            assert_eq!(bolt_color(&dev(-1, false, true), light), Some(full_color(light)));
-            assert_eq!(bolt_color(&dev(80, false, false), light), None);
-        }
-    }
-
-    #[test]
-    fn red_only_at_or_below_the_chosen_level_and_never_while_charging() {
-        let normal = rgb(1, 2, 3);
-        assert_eq!(level_color(&dev(30, false, false), false, normal, 30), low_color(false));
-        assert_eq!(level_color(&dev(31, false, false), false, normal, 30), normal);
-        assert_eq!(level_color(&dev(10, true, false), false, normal, 30), charging_color(false));
-        assert_eq!(level_color(&dev(50, false, false), false, normal, 50), low_color(false));
-    }
-}
-
 // ---- menu icons --------------------------------------------------------------------------------
 
 /// Segoe Fluent Icons code points used in the menus (one icon set, the one Windows 11 uses).
 pub mod glyph {
-    /// Not a font glyph: stands for the drawn earbuds icon (crate::gui::earbuds_icon).
-    pub const EARBUDS: char = '\u{F0000}';
-    pub const DASHBOARD: char = '\u{F246}';
-    /// Segoe MDL2 Assets (Windows 10) has no dashboard glyph: four tiles instead.
-    pub const DASHBOARD_MDL2: char = '\u{E80A}';
     pub const HISTORY: char = '\u{E81C}';
-    pub const STATISTICS: char = '\u{E9D2}';
-    pub const RENAME: char = '\u{E8AC}';
-    pub const RESET: char = '\u{E7A7}';
-    pub const WARNING: char = '\u{E7BA}';
-    pub const BELL: char = '\u{EA8F}';
-    pub const REFRESH: char = '\u{E72C}';
     pub const SYNC: char = '\u{E895}';
     pub const SETTINGS: char = '\u{E713}';
     pub const MONITOR: char = '\u{E7F4}';
     pub const POWER: char = '\u{E7E8}';
     pub const DOWNLOAD: char = '\u{E896}';
-    pub const MAIL: char = '\u{E715}';
     pub const EXIT: char = '\u{E8BB}';
     pub const INFO: char = '\u{E946}';
     pub const LANGUAGE: char = '\u{E774}';
@@ -377,29 +258,14 @@ pub mod glyph {
     pub const RIGHT: char = '\u{E76C}';
     pub const UP: char = '\u{E70E}';
     pub const DOWN: char = '\u{E70D}';
-    pub const DELETE: char = '\u{E74D}';
     pub const CHECK: char = '\u{E73E}';
-    pub const COLOR: char = '\u{E790}';
-    pub const PIN: char = '\u{E718}';
-    pub const LOCK: char = '\u{E72E}';
-    pub const BOLT: char = '\u{E945}';
-    pub const RING: char = '\u{EA3A}';
     pub const COPY: char = '\u{E8C8}';
-    pub const WIFI: char = '\u{E701}';
     pub const PICTURE: char = '\u{E91B}';
     pub const SHRINK: char = '\u{E73F}';
-    pub const CHIP: char = '\u{E950}';
     pub const TRAY: char = '\u{E90E}';
-    pub const NO_BATTERY: char = '\u{E996}';
-    pub const USB: char = '\u{E88E}';
     pub const SILENT: char = '\u{E74F}';
     pub const ADD: char = '\u{E710}';
     pub const FOLDER: char = '\u{E8B7}';
-    pub const CHAT: char = '\u{E8BD}';
-    pub const HEART: char = '\u{EB51}';
-    pub const CLOCK: char = '\u{E823}';
-    pub const TOUCH: char = '\u{E7C9}';
-    pub const GLOW: char = '\u{E706}';
 }
 
 /// Whether Segoe Fluent Icons is installed (Windows 11); otherwise Segoe MDL2 Assets is used.
@@ -426,7 +292,6 @@ pub fn icon_font_face() -> &'static str {
 /// A glyph as a 32-bit premultiplied bitmap of `size` px for a menu item (white on dark menus,
 /// black on light ones). The caller deletes it after the menu closed.
 pub fn glyph_bitmap(g: char, size: i32, dark: bool) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
-    let g = if g == glyph::DASHBOARD && !has_fluent_icons() { glyph::DASHBOARD_MDL2 } else { g };
     unsafe {
         let dc = CreateCompatibleDC(None);
         let bmi = BITMAPINFO {
@@ -448,18 +313,6 @@ pub fn glyph_bitmap(g: char, size: i32, dark: bool) -> Option<windows::Win32::Gr
         let old_f = SelectObject(dc, HGDIOBJ(f.0));
         let px = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
         px.fill(0);
-        if g == glyph::EARBUDS {
-            let (r, gg, b) = if dark { (255, 255, 255) } else { (0, 0, 0) };
-            let a = crate::gui::earbuds_icon(size, true, true);
-            for (p, a) in px.iter_mut().zip(a) {
-                *p = premul(r, gg, b, a);
-            }
-            SelectObject(dc, old_f);
-            SelectObject(dc, old_b);
-            let _ = DeleteObject(HGDIOBJ(f.0));
-            let _ = DeleteDC(dc);
-            return Some(bmp);
-        }
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, rgb(255, 255, 255));
         let mut rc = RECT { left: 0, top: 0, right: size, bottom: size };
@@ -850,25 +703,7 @@ pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMS
                 SetTextColor(dc, fg);
                 // Icon column: the check mark when checked, else the item's icon.
                 let mark = if checked { Some(glyph::CHECK) } else { item.glyph };
-                if mark == Some(glyph::EARBUDS) {
-                    // Drawn, not a font glyph: blended in the text colour.
-                    let n = px(16.0);
-                    let (x0, y0) = (px(9.0), (h - n) / 2);
-                    let (fr, fg_, fb) = split(fg);
-                    for (i, a) in crate::gui::earbuds_icon(n, true, true).into_iter().enumerate() {
-                        let (x, y) = (x0 + i as i32 % n, y0 + i as i32 / n);
-                        if a == 0 || x < 0 || x >= w || y < 0 || y >= h {
-                            continue;
-                        }
-                        let d = &mut pix[(y * w + x) as usize];
-                        let mixc = |sh: u32, f: u8| {
-                            let b = ((*d >> sh) & 0xFF) as f32;
-                            (b + (f as f32 - b) * a as f32 / 255.0).round() as u32
-                        };
-                        *d = mixc(16, fr) << 16 | mixc(8, fg_) << 8 | mixc(0, fb);
-                    }
-                } else if let Some(g) = mark {
-                    let g = if g == glyph::DASHBOARD && !has_fluent_icons() { glyph::DASHBOARD_MDL2 } else { g };
+                if let Some(g) = mark {
                     let old = SelectObject(dc, HGDIOBJ(st.icons.0));
                     let mut r = RECT { left: px(9.0), top: 0, right: px(9.0) + px(16.0), bottom: h };
                     draw_text(dc, &g.to_string(), &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);

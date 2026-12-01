@@ -1,7 +1,7 @@
 //! Shared pieces of the setup and of the program itself: names, folders and registry keys,
 //! registry access, shortcuts and a verbose, timestamped console log. Everything lives in its own
-//! folders, keys, shortcuts, window classes and autostart entry, so the original C++ PrayerBar
-//! (Program Files\PrayerBar, HKCU\Software\WirelessBattery) is never touched.
+//! folders, keys, shortcuts, window classes and autostart entry, so other programs (also the one
+//! PrayerBar is built on, installed side by side) are never touched.
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -43,7 +43,7 @@ pub fn label_of(version: &str) -> String {
 pub struct Edition {
     /// "PrayerBar"
     pub name: &'static str,
-    /// "Taskbar"
+    /// Short name for folders and logs: "PrayerBar".
     pub short: &'static str,
     pub exe: &'static str,
     /// HKCU key with InstallLocation / Version (and the program's own settings).
@@ -412,14 +412,13 @@ fn act_on_matching_process<H: Copy>(
     image(handle).is_some_and(|path| same_path(&path, exe)) && action(handle)
 }
 
-/// Window classes of PrayerBar's windows (the program and the windows it opens in their own
-/// processes: dashboard, rename dialog), asked to close before files are replaced.
-const WINDOW_CLASSES: [&str; 3] = ["PrayerBar.Dashboard", "PrayerBar.Rename", "PrayerBar.Main"];
+/// Window classes of PrayerBar's windows, asked to close before files are replaced.
+const WINDOW_CLASSES: [&str; 1] = ["PrayerBar.Main"];
 
 /// Stops every process that runs `exe` (the installed program file, full path): first asks its
 /// windows to close (WM_CLOSE), then, after ~3 s, ends what is still running - but only processes
-/// whose program file is exactly `exe`. Another copy of PrayerBar elsewhere (a portable copy, the
-/// original C++ PrayerBar) is never touched. Returns whether the main program was running.
+/// whose program file is exactly `exe`. Another copy of PrayerBar elsewhere (a portable copy) or
+/// another program is never touched. Returns whether the main program was running.
 pub fn stop_running(ed: &Edition, exe: &std::path::Path, log: &Log) -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};

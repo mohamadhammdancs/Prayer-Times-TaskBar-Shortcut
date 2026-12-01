@@ -1,47 +1,37 @@
-//! PrayerBar. Runs in the background (the installer can add it to autostart)
-//! and draws "🎧 25%  🖱 32%" straight onto the taskbar, left of the notification area, so no
-//! hovering is needed. Levels reload every minute. Left click does nothing; right click opens the
-//! menu (warning levels, refresh options, exit). When the taskbar cannot host the strip (vertical
-//! taskbar, unknown Explorer layout) it falls back to one notification-area icon per device.
+//! PrayerBar. Runs in the background (the installer can add it to autostart) and draws its
+//! entries straight onto the taskbar, left of the notification area; hovering one shows its card.
+//! The entries are read again every 30 seconds. Right click opens the menu. When the taskbar
+//! cannot host the strip (vertical taskbar, unknown Explorer layout) it falls back to one
+//! notification-area icon per entry.
 #![windows_subsystem = "windows"]
 
 #[path = "taskbar/tray_space.rs"]
 mod tray_space;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::Instant;
 
-use prayerbar::alerts::{self, PlaybackError};
 use prayerbar::cardfx::{BlurScratch, CardBg, CardContent, Layer, compose_card};
-use prayerbar::device::Missing;
 use prayerbar::i18n::{n_, tr, trf};
-use prayerbar::settings;
-use prayerbar::stats::fmt_hours;
-use prayerbar::sysmon::Sensor;
 use prayerbar::ui::{self, rgb, split};
-use prayerbar::{DeviceKind, DeviceStatus};
-use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use prayerbar::DeviceStatus;
+use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
-use windows::Win32::UI::Controls::{
-    TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK, TTM_ADDTOOLW, TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
-};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-const WM_POLL_DONE: u32 = WM_APP + 2;
 const WM_TRAY: u32 = WM_APP + 3;
-const WM_QUICK_DONE: u32 = WM_APP + 4;
 const WM_UPDATE_CHECKED: u32 = WM_APP + 5;
 const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 6;
 /// The automatic check's own process ended: its exit code (see update_check_code).
@@ -49,40 +39,30 @@ const WM_AUTO_CHECKED: u32 = WM_APP + 11;
 const WM_SHOW_UPDATED: u32 = WM_APP + 7;
 /// tray_probe found where a secondary taskbar's notification area begins.
 const WM_TRAY_PROBED: u32 = WM_APP + 8;
-/// A pair of same-named connections was found: ask once whether to join them.
-const WM_SAME_NAME_PROMPT: u32 = WM_APP + 10;
 
 /// How often a popup widget is drawn again in case Windows lost its image.
 const REDRAW_EVERY: std::time::Duration = std::time::Duration::from_millis(2_900);
-/// A widget drawn as rings for lack of room stays so at least this long.
-const REGROW_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Opens the menu a notification-area icon asked for (see WM_TRAY).
 const WM_TRAY_MENU: u32 = WM_APP + 32;
-const WM_SYS_DONE: u32 = WM_APP + 30;
-/// A widget changed between its own style and rings for lack of room: draw it again.
-const WM_RESQUEEZE: u32 = WM_APP + 31;
 /// Another window came to the front: copies over a full-screen window step aside at once.
 const WM_FOREGROUND: u32 = WM_APP + 20;
-/// A background write of the history finished (wparam: 1 = written).
-const WM_HISTORY_SAVED: u32 = WM_APP + 9;
 // Not exported by the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_POLL: usize = 1;
+/// How often the entries are read again (TIMER_POLL).
+const POLL_MS: u32 = 30_000;
 const TIMER_PLACE: usize = 2;
-const TIMER_DEVCHANGE: usize = 3;
-const TIMER_BTWATCH: usize = 4;
-const TIMER_QUICK: usize = 5;
 const TIMER_AUTO_UPDATE: usize = 6;
 /// "Update finished" message shortly after the first start of an updated version.
 const TIMER_UPDATED: usize = 7;
 /// Frames of the hover card's fade / slide (~60 per second while it runs).
 const TIMER_CARD: usize = 20;
-/// Removes the low-battery notification's temporary icon.
+/// Removes a notification's temporary icon.
 const TIMER_NOTIFY: usize = 21;
 /// While the mouse is off the strip with the card open: is it on the card, or gone?
 const TIMER_AWAY: usize = 22;
-/// Devices sliding to their new places on the strip.
+/// Frames of entries appearing on or leaving the strip.
 const TIMER_SLIDE: usize = 23;
 /// Frames of a strip popping in as it appears on a monitor, or out as it leaves one.
 const TIMER_MIRROR_IN: usize = 24;
@@ -91,26 +71,11 @@ const TIMER_GLIDE: usize = 25;
 /// The taskbar's items checked again soon after a window opens or closes (its task button comes
 /// or goes): LEFT_PROBES times beside the icons, once next to the clock.
 const TIMER_LEFT_PROBE: usize = 26;
-/// Frames of the charging animation (green light passing over charging devices).
-const TIMER_CHARGE: usize = 27;
-const TIMER_BADGE: usize = 28;
-/// Frames of the ring's charging plug / unplug animation.
-const TIMER_RING_CHARGE: usize = 29;
-const TIMER_VIBRATION: usize = 30;
-/// The hover card's relative measurement time is about to change.
-const TIMER_CARD_AGE: usize = 32;
+/// Frames of an entry's text sliding to a new value (LEVEL_MS).
+const TIMER_LEVEL: usize = 29;
 /// Private memory the widget may keep resident; more is handed back to Windows at once.
 const KEEP_RESIDENT: usize = 700 * 1024;
 const MEMORY_LOOK: std::time::Duration = std::time::Duration::from_millis(10);
-const CHARGE_FRAME_MS: u32 = 40;
-/// Length of the show / hide animation of the connection badges.
-const BADGE_MS: f32 = 220.0;
-/// How long the top of the ring moves aside for the charging bolt (and back on unplug).
-const RING_CHARGE_MS: f32 = 1000.0;
-/// Fraction of the ring removed at the top while it is on power.
-const RING_GAP: f32 = 0.2;
-/// One pass of the charging animation over a device.
-const CHARGE_SWEEP_MS: f32 = 1800.0;
 const LEFT_PROBES: u8 = 4;
 /// Checks of the taskbar's items after its icons were aligned anew: Explorer moves them (and the
 /// weather button) over a second or two.
@@ -124,20 +89,12 @@ const ROOM_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 const GLIDE_MS: f32 = 260.0;
 /// Length of that pop-in.
 const MIRROR_IN_MS: f32 = 320.0;
-/// How long a device takes to slide to its new place (ms).
-const SLIDE_MS: f32 = 220.0;
 /// An item appearing on the strip first opens its space (the others move aside), then pops in;
 /// one leaving pops out, then its space closes. Durations in ms.
 const SPACE_MS: f32 = 200.0;
 const POP_MS: f32 = 260.0;
 /// Items appearing together pop in one after another, this far apart (ms).
 const STAGGER_MS: u64 = 70;
-/// Key of the "no devices found" glyph on the strip.
-const NONE_KEY: &str = "\u{0}none";
-/// "Rising level means charging": a phone whose level stays the same this long is not charging.
-const RISE_FLAT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-/// The refresh glyph's item while a refresh started from the menu runs.
-const REFRESH_KEY: &str = "\u{0}refresh";
 
 /// An item appearing on or leaving the strip.
 struct Presence {
@@ -203,42 +160,20 @@ impl<T: PartialEq> Change<T> {
     }
 }
 
-/// No device's value is moving, or stopped so lately that its last frame may still be to draw.
-fn only_sensors_move<T: PartialEq>(changes: &HashMap<String, Change<T>>, now: Instant) -> bool {
-    changes.iter().all(|(key, c)| {
-        key.starts_with(prayerbar::sysmon::SYS_PREFIX) || c.from == c.to || now.saturating_duration_since(c.at).as_secs_f32() * 1000.0 > LEVEL_MS + 100.0
-    })
-}
-
-/// The ring's filled share on its way to `level` (0 to 1): it grows or shrinks to a new value.
-fn ring_step(rings: &mut HashMap<String, Change<f32>>, key: &str, level: f32, now: Instant) -> f32 {
-    let c = rings.entry(key.to_string()).or_insert(Change { from: level, to: level, up: false, at: now });
-    if c.to != level {
-        // From where it is now, also part-way through the last change.
-        c.from += (c.to - c.from) * c.progress(now);
-        c.to = level;
-        c.at = now;
-    }
-    c.from + (c.to - c.from) * c.progress(now)
-}
-
 /// One item on the strip this frame.
 #[derive(Clone)]
 struct Item {
-    key: String,
-    /// The device (None for the "no devices found" glyph).
+    /// The entry (as it was last shown, while it leaves).
     dev: Option<DeviceStatus>,
-    /// Its place among the visible devices (hit-testing); None while it leaves.
+    /// Its place among the visible entries (hit-testing); None while it leaves.
     vis: Option<usize>,
     /// Share of its width it takes, and how far it has popped in.
     f: f32,
     p: f32,
 }
-/// Notification-area id of the low-battery notification (device icons use hashes of their keys).
-// Temporary notification icons use the high bit, outside the device icon ID range.
+/// Notification-area id of a notification (fallback icons use hashes of their keys).
+// Temporary notification icons use the high bit, outside the fallback icon ID range.
 const NOTIFY_UID: u32 = 0x8000_0000;
-/// The app's own notification-area icon, shown while no device is and the empty-strip icon is off.
-const APP_UID: u32 = 0x5BA8;
 const CARD_SHOW_MS: f32 = 160.0;
 const CARD_HIDE_MS: f32 = 110.0;
 /// How long the mouse may be off both the strip and the card before the card closes.
@@ -276,12 +211,6 @@ impl Drop for MenuGuard {
 }
 
 static AUTO_UPDATE_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// How often receivers whose device is off or asleep are checked again.
-const QUICK_MS: u32 = 10_000;
-const WM_DEVICECHANGE_MSG: u32 = 0x0219;
-const DBT_DEVNODES_CHANGED: usize = 0x0007;
-const DBT_DEVICEARRIVAL: usize = 0x8000;
-const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 /// Seconds the strip may be impossible to place before falling back to notification-area icons.
 const FALLBACK_AFTER_TICKS: u32 = 3;
 /// Ticks with room again before the notification-area icons go back to the widget.
@@ -295,28 +224,15 @@ const NO_ROOM_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 /// location) take the space for a short while.
 const ROOM_SAID_TICKS: u32 = 30;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
-const PBT_APMSUSPEND: usize = 0x0004;
-/// Battery refresh intervals offered in the menu, in minutes.
-const INTERVALS: [(u32, &str); 5] = [(1, n_("1 minute")), (5, n_("5 minutes")), (10, n_("10 minutes")), (30, n_("30 minutes")), (60, n_("1 hour"))];
-/// 30..34: menu ids 10 / 11 belong to ID_ICONS_MODE / ID_VERSIONS (issue #171).
-const ID_INTERVAL_BASE: usize = 30;
-const ID_ON_CHANGE: usize = 20;
-const MIN_GRACE_SEC: u64 = 150;
 const ID_EXIT: usize = 1;
-const ID_REFRESH_DEVICES: usize = 2;
-const ID_REFRESH_LEVELS: usize = 3;
 const ID_CHECK_UPDATES: usize = 4;
-const ID_REQUEST: usize = 5;
 const ID_AUTOSTART: usize = 6;
 const ID_AUTO_UPDATE: usize = 7;
 const ID_BACKGROUND: usize = 8;
 const ID_SILENT_UPDATE: usize = 9;
 const ID_ICONS_MODE: usize = 10;
 const ID_VERSIONS: usize = 11;
-const ID_DASHBOARD: usize = 12;
 const ID_COMPACT: usize = 13;
-const ID_SYSTEM_STATS: usize = 14;
-const _: () = assert!(ID_INTERVAL_BASE > ID_ON_CHANGE && ID_INTERVAL_BASE + INTERVALS.len() <= ID_MONITOR_ALL, "menu ids overlap");
 /// "Show widget on": all monitors, main monitor only, or ID_MONITOR_FIRST + i for one other monitor.
 const ID_MONITOR_ALL: usize = 40;
 const ID_MONITOR_MAIN: usize = 41;
@@ -339,17 +255,6 @@ const ID_SIDE_BEFORE: usize = 119;
 const ID_POSITION_MOVE: usize = 211;
 /// "Mirror other widgets": every taskbar's widget alike, or each with its own place and order.
 const ID_MIRRORING: usize = 212;
-/// "Lock device positions": no dragging or moving the devices on the strip.
-const ID_LOCK_ORDER: usize = 213;
-/// "Charging animation" and "Ring style".
-const ID_CHARGE_ANIM: usize = 214;
-const ID_RING: usize = 215;
-/// "Show connection icons": a small dongle / Bluetooth / Wi-Fi badge next to each device.
-const ID_CONNECTION_ICONS: usize = 216;
-/// "Colour by level": levels and ring arcs green / yellow / red.
-const ID_LEVEL_COLORS: usize = 218;
-/// "PlayStation battery over Bluetooth": off unless chosen (drivers/playstation.rs, #906).
-const ID_PS_BLUETOOTH: usize = 219;
 
 /// Widget positions (registry WidgetLeft): next to the clock, at the left end, right after the
 /// taskbar icons, right before them (centred icons), or where it was put with the mouse.
@@ -362,14 +267,6 @@ const SIDE_FREE: u32 = 4;
 const ID_HELP_GITHUB: usize = 200;
 const ID_HELP_RELEASE_FIRST: usize = 201;
 const HELP_RELEASES: usize = 5;
-const ID_HELP_DISCORD: usize = 207;
-/// The project's Discord server (a permanent invite).
-const DISCORD_URL: &str = "https://discord.gg/aVp2E7a9tb";
-/// "PrayerBar is free and will stay free": opens the page for a tip.
-const ID_HELP_FREE: usize = 208;
-const SUPPORT_URL: &str = "https://revolut.me/p2ps";
-/// "Show the icon when no device is connected".
-const ID_SHOW_EMPTY: usize = 210;
 /// "Grey hover card": the card keeps its own grey instead of taking the taskbar's colour (#850).
 const ID_GREY_CARD: usize = 217;
 const POSITION_MAX: u32 = 1000;
@@ -388,15 +285,13 @@ const ID_LANG_FOLDER: usize = 122;
 const ID_LANG_FIRST: usize = 130;
 const ID_LANG_LAST: usize = 199;
 const _: () = assert!(
-    ID_POSITION_RIGHT < ID_HEIGHT_FIRST && ID_HEIGHT_DOWN < ID_LANG_AUTO && ID_HEIGHT_CUSTOM < ID_LANG_AUTO && ID_LANG_LAST < settings::MENU_BASE,
+    ID_POSITION_RIGHT < ID_HEIGHT_FIRST && ID_HEIGHT_DOWN < ID_LANG_AUTO && ID_HEIGHT_CUSTOM < ID_LANG_AUTO && ID_LANG_LAST < ID_HELP_GITHUB,
     "menu ids overlap"
 );
 
 pub const MAIN_CLASS: windows::core::PCWSTR = w!("PrayerBar.Main");
 const STRIP_CLASS: windows::core::PCWSTR = w!("PrayerBar.Strip");
 const SETTINGS_KEY: &str = prayerbar::install::TASKBAR.settings_key;
-/// Folder name of this edition's data (%LOCALAPPDATA%\PrayerBar).
-const EDITION: &str = prayerbar::install::TASKBAR.short;
 
 /// BH_PROFILE (measurements only): time spent on the hover card, written to the debug log
 /// (%TEMP%h2.log, with BH_DEBUG) each time the card closes.
@@ -427,58 +322,13 @@ mod prof {
     }
 }
 
-/// BH_DEMO (diagnostics and measurements only): two made-up devices on the strip, so the hover
-/// card can be tried and measured without devices at hand. They are never written to the history.
-fn demo_devices() -> Vec<DeviceStatus> {
-    if std::env::var_os("BH_DEMO").is_none() {
-        return Vec::new();
-    }
-    let dev = |key: &str, name: &str, kind: DeviceKind, percent: i32, charging: bool| DeviceStatus {
-        key: key.into(),
-        name: name.into(),
-        via: "Demo (BH_DEMO)".into(),
-        kind,
-        percent,
-        charging,
-        ..Default::default()
-    };
-    vec![dev("demo:headset", "Demo headset", DeviceKind::Headset, 38, true), dev("demo:mouse", "Demo mouse with a longer name", DeviceKind::Mouse, 64, false)]
+/// The entries the strip shows. For now one placeholder entry.
+fn entries() -> Vec<DeviceStatus> {
+    vec![DeviceStatus { key: "prayer:next".into(), name: "PrayerBar".into(), level_text: "PrayerBar".into(), percent: -1, ..Default::default() }]
 }
 
-/// A dashboard window is open (it shows the history file, so that is kept current).
-fn dashboard_open() -> bool {
-    prayerbar::dashboard::any_open()
-}
-
-fn history_path() -> std::path::PathBuf {
-    prayerbar::history::History::path(EDITION)
-}
-
-/// A notification-area icon to show: device key, text in the icon, colour, level, tooltip.
+/// A notification-area icon to show: entry key, text in the icon, colour, level, tooltip.
 type TrayIcon = (String, String, COLORREF, i32, String);
-
-struct Tracked {
-    status: DeviceStatus,
-    seen: Instant,
-    /// The name the device reports (status.name is the user's name for it, if it has one).
-    reported: String,
-}
-
-/// Ring power states, in the order the bolt colour moves through them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RingPower {
-    Off,
-    Charging,
-    Full,
-}
-
-/// One ring animation: the state it came from, the state it is going to, and when it started.
-#[derive(Clone, Copy)]
-struct RingAnim {
-    at: Instant,
-    from: RingPower,
-    to: RingPower,
-}
 
 /// Blend two COLORREFs (stored as 0x00BBGGRR) channel by channel.
 fn mix_color(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
@@ -493,21 +343,8 @@ struct App {
     main: HWND,
     strip: HWND,
     taskbar: HWND,
-    devices: BTreeMap<String, Tracked>,
-    order: Vec<String>,
-    polling: bool,
-    loaded: bool,
-    /// A refresh started from the menu: show the ↻ indicator until it finishes.
-    manual: bool,
-    /// "Refresh devices": forget every known device (no grace period) on the next result.
-    forget: bool,
-    /// Devices whose status line is saved for the dashboard this session: (name, kind, via).
-    known_saved: HashMap<String, (String, u8, String)>,
-    /// Whether the devices were enumerated at least once (the first read always enumerates).
-    scanned: bool,
-    /// The next poll was triggered by a device connecting / disconnecting: devices that are gone
-    /// and have no sleep grace period disappear at once instead of after MIN_GRACE_SEC.
-    devchange: bool,
+    /// The entries on the strip, in order.
+    devices: Vec<DeviceStatus>,
     /// The main taskbar's widget: its render, hit ranges and animations.
     mv: View,
     /// The copies on other monitors (and the hidden ones kept ready), each rendered for its own
@@ -515,10 +352,6 @@ struct App {
     views: HashMap<isize, View>,
     /// Fonts for the other monitors' DPI scales (the main one's are `fonts`).
     fonts_more: Vec<Fonts>,
-    /// Icon fonts of the ring style, per DPI scale.
-    ring_fonts: Vec<(f32, HFONT)>,
-    /// Strip the device being dragged belongs to.
-    drag_on: HWND,
     /// Widget position (SIDE_*) and, for SIDE_FREE, its left edge (px at 100 %, from the
     /// taskbar's left end).
     side: u32,
@@ -526,23 +359,8 @@ struct App {
     /// "Mirror other widgets" (default on): every taskbar's widget has the main one's place and
     /// order. Off: each has its own (App.views[..].lay).
     mirroring: bool,
-    /// "Lock device positions": the devices can't be dragged or moved.
-    lock_order: bool,
-    /// "Charging animation": a green light passes over charging devices (since charge_t0).
-    charge_anim: bool,
     /// "Grey hover card" (#850).
     grey_card: bool,
-    charge_t0: ChargeClock,
-    /// "Colour by level": levels and ring arcs green / yellow / red (settings::LevelBand).
-    level_colors: bool,
-    /// "Ring style": each device as its icon inside a ring filled to its level.
-    ring: bool,
-    /// Ring power transitions: from which bolt colour to which, including 100% (blue) and unplug.
-    ring_charge: HashMap<String, RingAnim>,
-    /// Show a small connection badge (dongle, Bluetooth, Wi-Fi, cable) next to each device.
-    connection_icons: bool,
-    /// Toggling the badges: when it started and whether they are appearing (else disappearing).
-    badge_at: Option<(Instant, bool)>,
     /// "Change position" running: (strip, where the mouse holds it, its layout before).
     moving: Option<(HWND, i32, Layout)>,
     /// Strip the right-click menu was opened on (its widget's settings are the ones changed).
@@ -570,41 +388,21 @@ struct App {
     /// created at the moment it is needed loses its first updates (its pop-in stalled, or it
     /// stayed blank), so a copy is made ahead of time and reused when the widget comes back.
     parked: Vec<(HWND, HWND)>,
-    /// Hover tooltip (tracking tooltip owned by the main window) and what it shows right now.
-    tip: HWND,
-    /// Hover card (device, level, last 24 hours) and the levels it charts.
+    /// Hover card of the entry under the mouse.
     card: HWND,
     card_anim: CardAnim,
-    /// Rendered card contents of the last two devices shown (moving back and forth between two
-    /// devices reuses them instead of drawing the text and chart again).
+    /// Rendered card contents of the last two entries shown (moving back and forth between two
+    /// entries reuses them instead of drawing them again).
     card_cache: Vec<Rc<CardContent>>,
     /// The card's bitmap, kept while the card is open (one allocation, not one per frame).
     card_surface: Option<Surface>,
     /// Scratch buffers of the card's blur, kept while the card is open.
     blur_scratch: BlurScratch,
-    /// Hour picked on the card's chart with the mouse (device key, time): its level and change
-    /// are shown above the chart.
-    card_scrub: Option<(String, u64)>,
-    /// Top and bottom of the card's chart (card pixels), to map the mouse to a time.
-    card_chart_y: (i32, i32),
     /// Since when the mouse is on neither the strip nor the card: the card closes shortly after,
     /// so the mouse can move from the strip onto it.
     card_away: Option<Instant>,
-    /// A card opened by a click: (device key, strip). Another click or the menu closes it; the
-    /// mouse leaving both the strip and the card closes it only in the "Away" mode (#439).
-    card_pinned: Option<(String, HWND)>,
-    /// Which of the two ways above the pinned card uses (the default is "click elsewhere").
-    card_dismiss: settings::CardDismiss,
-    /// Mouse hook while a "click elsewhere" card is open.
-    click_hook: Option<HHOOK>,
-    /// The left button moved far enough to be a drag, not a click.
-    drag_moved: bool,
     /// Fonts of the strip and the card for the current DPI scale.
     fonts: Option<Fonts>,
-    history: prayerbar::history::History,
-    history_writer: prayerbar::history::HistoryWriter,
-    /// Last time the history was written.
-    history_saved: Option<Instant>,
     tip_for: Option<usize>,
     tracking: bool,
     taskbar_created: u32,
@@ -620,14 +418,8 @@ struct App {
     vertical: bool,
     /// Consecutive seconds the strip could not be placed.
     fail_ticks: u32,
-    /// Fallback icons: device key -> (icon id, icon handle).
+    /// Fallback icons: entry key -> (icon id, icon handle).
     tray: BTreeMap<String, (u32, HICON)>,
-    /// Last Bluetooth connection signature (connect / disconnect detection).
-    bt_sig: u64,
-    /// A device change arrived while a read was running: read again as soon as it finishes.
-    pending_change: bool,
-    /// Receivers / cables (vid, pid) whose device reported "off" in the last read.
-    offline_hw: HashSet<(u16, u16)>,
     /// Light taskbar theme and the optional extra gap (TaskbarOffset), read once and again only
     /// when Windows reports a settings change - not from the registry every second.
     light: bool,
@@ -653,13 +445,6 @@ struct App {
     crowded_ticks: u32,
     /// Since when the main widget has had no room.
     no_room_since: Option<Instant>,
-    /// Devices whose last reading dropped to 0 % at once, not yet confirmed (see doubt_zero).
-    zero_once: HashSet<String>,
-    /// Phones with "Rising level means charging": (last level, charging as worked out, when the
-    /// level last changed).
-    rising: HashMap<String, (i32, bool, Instant)>,
-    /// When "not enough room" was last said (once per crowding, at most every 10 minutes).
-    crowded_said: Option<Instant>,
     /// "SHELLHOOK" message: windows opening and closing.
     shell_msg: u32,
     /// Copies of the strip on the taskbars of other monitors ("Show widget on"): (taskbar, strip).
@@ -680,129 +465,44 @@ struct App {
     align_left: bool,
     /// With align_left: right after the last task button (also centred ones), not at the left end.
     after_icons: bool,
-    /// "Show the icon when no device is connected" turned off: nothing on the strip then, and the
-    /// app's own notification-area icon (APP_UID) holds the menu.
-    hide_empty: bool,
-    /// "Show CPU, GPU and RAM" on the main widget (default off): a widget of their own.
-    sys_enabled: bool,
-    /// The latest reading of each sensor (CPU, GPU, RAM), and the loads of the last minutes.
-    sensors: Vec<Sensor>,
-    sensor_log: HashMap<String, VecDeque<u8>>,
-    /// Counts the readings: an open sensor card is drawn again for each.
-    sensor_seq: u64,
-    /// Levels sliding to a new value: the digits (device -> text) and the rings (device -> share).
+    /// Texts sliding to a new value (entry -> text), and the value each was last drawn for.
     digits: HashMap<String, Change<String>>,
-    rings: HashMap<String, Change<f32>>,
     digit_values: HashMap<String, i32>,
-    /// The sensors' widgets, one per taskbar that shows them: (taskbar, popup).
-    sensor_strips: Vec<(HWND, HWND)>,
-    /// Their places (registry key -> layout), read once.
-    sensor_lays: RefCell<HashMap<String, Layout>>,
-    /// Devices no shown widget has: left out of the strip's list altogether.
-    pool_hidden: HashSet<String>,
-    app_icon: Option<HICON>,
     compact: bool,
     /// Version the setup just updated from (shown once in "Update finished").
     updated_from: Option<String>,
-    /// Names chosen with "Rename device" (device key -> name).
-    names: std::collections::HashMap<String, String>,
-    /// Connections joined into one device (#644): secondary key -> key that keeps the readings.
-    merged: std::collections::HashMap<String, String>,
-    /// Same-named pair found in the latest read, waiting for the one-time offer on the UI thread.
-    duplicate_prompt: Option<(String, String)>,
-    /// The devices' own settings as last read, and whether a frame of a level on its way is being
-    /// drawn: only those frames use them as kept (nothing changes a setting in between).
-    dev_looks: HashMap<String, DevLook>,
-    level_frame: bool,
     /// When each popup widget was last drawn again just in case (see place_widget).
     redrawn: HashMap<isize, Instant>,
-    /// Widgets drawn in the ring style (narrower) because their own style has no room, each with
-    /// the moment it became so.
-    squeezed: RefCell<HashMap<isize, Instant>>,
-    /// Widgets that just changed between the two: they pop in once drawn (WM_RESQUEEZE).
-    resqueezed: RefCell<Vec<HWND>>,
-    /// Width a squeezed widget would have in the style the user chose.
-    full_w: HashMap<isize, i32>,
     /// (strip's screen x, tries) to have a segmented taskbar take the strip in (#850).
     segment_tries: (i32, u32),
-    /// Keys of the devices with "Keep on the taskbar when disconnected".
-    kept: HashSet<String>,
-    /// Keys of the devices with "Show on the taskbar" turned off.
-    hidden: HashSet<String>,
-    /// Notification latch and the devices waiting for the shared tray notification icon.
-    low_battery: alerts::Notifications,
-    low_queue: VecDeque<String>,
-    vibrations: alerts::Vibrations,
-    alerts_suspended: bool,
-    poll_alerts_valid: bool,
-    /// Icon of the low-battery notification while it is shown.
+    /// Icon of the notification while it is shown.
     notify_icon: Option<HICON>,
     notify_uid: u32,
-    /// Registered message: a device was renamed.
-    names_msg: u32,
-    /// Device order chosen by the user (dragged on the strip, or "Move left / right").
-    saved_order: Vec<String>,
-    /// Key of the device being dragged along the strip (left button held).
-    drag: Option<String>,
-    /// While dragging: the mouse along the strip, and where in the device it was grabbed.
-    drag_at: i32,
-    grab: i32,
-    /// The order changed since the last render: devices slide from where they were drawn (handed
-    /// to every widget at its next render).
-    reordered: bool,
-    /// When each device was last written as seen, and when unseen devices were last forgotten.
-    seen_saved: std::collections::HashMap<String, u64>,
-    forgot_at: u64,
     /// Items appearing on or leaving the strip, and the items of the last render (with the
     /// device as it was, so one that left can still pop out).
     presence: std::collections::HashMap<String, Presence>,
     shown: Vec<(String, Option<DeviceStatus>)>,
 }
 
-/// A device's own settings that drawing it needs (each a registry read).
-#[derive(Clone)]
-struct DevLook {
-    threshold: i32,
-    red_icon: bool,
-    glow: bool,
-    color: settings::IconColor,
-    icon: Option<String>,
-    buds: settings::BudsStyle,
-}
-
-/// One taskbar's widget: what it shows, where its devices are, and how they move. Every taskbar's
-/// widget is rendered on its own, for that taskbar's DPI, height and orientation (a copy of the
-/// main one's pixels came out at the wrong scale on a monitor with other scaling).
+/// One taskbar's widget: what it shows and where its entries are. Every taskbar's widget is
+/// rendered on its own, for that taskbar's DPI, height and orientation (a copy of the main one's
+/// pixels came out at the wrong scale on a monitor with other scaling).
 #[derive(Default)]
 struct View {
     /// The last render (premultiplied), and the same on the hover plate.
     px: Vec<u32>,
     lit: Vec<u32>,
     size: SIZE,
-    /// Ranges of the devices along the strip (x, or y on a vertical taskbar): (from, to, device index).
+    /// Ranges of the entries along the strip (x, or y on a vertical taskbar): (from, to, entry index).
     hits: Vec<(i32, i32, usize)>,
-    /// Where each device starts along the strip in the last render: its place, and where it was
-    /// drawn (moving devices are drawn away from their place).
-    starts: HashMap<String, i32>,
-    drawn_at: HashMap<String, f32>,
-    /// Devices sliding to a new place: distance still to go when it started, and when.
-    slides: HashMap<String, (f32, Instant)>,
-    /// The order changed since this widget's last render.
-    reordered: bool,
-    /// Length of the strip in the last render (width, or height on a vertical taskbar).
-    strip_len: i32,
     /// DPI scale and orientation it was rendered for.
     scale: f32,
     vertical: bool,
-    /// Its own place and order ("Mirror other widgets" off); None: the main widget's.
+    /// Its own place ("Mirror other widgets" off); None: the main widget's.
     lay: Option<Layout>,
-    /// A sensors' widget: its items appearing or leaving, and those of its last render (the
-    /// devices' widgets share the app's).
-    shown: Vec<(String, Option<DeviceStatus>)>,
-    presence: HashMap<String, Presence>,
 }
 
-/// Where a widget sits on its taskbar and in which order it shows the devices.
+/// Where a widget sits on its taskbar.
 #[derive(Clone, Default, PartialEq)]
 struct Layout {
     side: u32,
@@ -812,69 +512,43 @@ struct Layout {
     offset_y: i32,
     /// SIDE_FREE: left edge (px at 100 %) from the taskbar's left end.
     free_x: i32,
-    /// The sensors' widget, dropped next to the devices' one (DOCK_*): it moves along with it.
-    dock: u32,
-    /// Saved device order.
-    order: Vec<String>,
     /// Its own look, used with "Mirror other widgets" off.
     look: Look,
 }
 
-/// What a widget shows and how: the settings each taskbar has for itself with "Mirror other
+/// What a widget looks like: the settings each taskbar has for itself with "Mirror other
 /// widgets" off.
 #[derive(Clone, Default, PartialEq, Debug)]
 struct Look {
-    ring: bool,
     compact: bool,
     background: bool,
-    badges: bool,
-    charge_anim: bool,
-    /// "Show CPU, GPU and RAM".
-    sensors: bool,
-    /// "Colour by level".
-    level_colors: bool,
-    /// Devices and sensors with "Show on the taskbar" turned off.
-    hidden: HashSet<String>,
 }
 
 /// The registry names of a look's switches.
-const LOOK_VALUES: [&str; 7] = ["WidgetStyle", "CompactWidget", "WidgetBackground", "ConnectionIcons", "ChargingAnimation", "SystemStats", "LevelColors"];
+const LOOK_VALUES: [&str; 2] = ["CompactWidget", "WidgetBackground"];
 
 impl Look {
-    fn switches(&self) -> [bool; 7] {
-        [self.ring, self.compact, self.background, self.badges, self.charge_anim, self.sensors, self.level_colors]
+    fn switches(&self) -> [bool; 2] {
+        [self.compact, self.background]
     }
 
-    fn from_switches([ring, compact, background, badges, charge_anim, sensors, level_colors]: [bool; 7], hidden: HashSet<String>) -> Look {
-        Look { ring, compact, background, badges, charge_anim, sensors, level_colors, hidden }
+    fn from_switches([compact, background]: [bool; 2]) -> Look {
+        Look { compact, background }
     }
 }
 
 /// The look saved for a widget under `key`; what it has not saved is the main widget's (`base`).
 fn load_look(key: &str, base: &Look) -> Look {
     let main = base.switches();
-    let switches = std::array::from_fn(|i| prayerbar::util::reg_get_dword(key, LOOK_VALUES[i]).map_or(main[i], |v| v != 0));
-    let mut hidden = base.hidden.clone();
-    for (device, hide) in settings::hidden_overrides(key) {
-        if hide {
-            hidden.insert(device);
-        } else {
-            hidden.remove(&device);
-        }
-    }
-    Look::from_switches(switches, hidden)
+    Look::from_switches(std::array::from_fn(|i| prayerbar::util::reg_get_dword(key, LOOK_VALUES[i]).map_or(main[i], |v| v != 0)))
 }
 
-/// Saves a widget's own look. Every device hidden in it or in the main widget (`also`) gets its
-/// own value, so a later change of the main widget leaves this one as it is.
-fn save_look(key: &str, look: &Look, also: &HashSet<String>) {
+/// Saves a widget's own look.
+fn save_look(key: &str, look: &Look) {
     if let Some(k) = prayerbar::install::create(prayerbar::install::HKCU, key) {
         for (name, on) in LOOK_VALUES.iter().zip(look.switches()) {
             k.set_dword(name, on as u32);
         }
-    }
-    for device in look.hidden.union(also) {
-        settings::set_hidden_override(key, device, look.hidden.contains(device));
     }
 }
 
@@ -886,20 +560,14 @@ fn widget_key(bar: HWND) -> String {
 /// The own layout saved for the widget on `bar`'s monitor, if there is one; `base` is the main
 /// widget's look.
 fn load_layout(bar: HWND, base: &Look) -> Option<Layout> {
-    load_layout_at(&widget_key(bar), base)
-}
-
-/// The place and order saved under the registry key `key`.
-fn load_layout_at(key: &str, base: &Look) -> Option<Layout> {
-    let side = prayerbar::util::reg_get_dword(key, "WidgetLeft")?;
+    let key = widget_key(bar);
+    let side = prayerbar::util::reg_get_dword(&key, "WidgetLeft")?;
     Some(Layout {
         side,
-        offset: prayerbar::util::reg_get_dword(key, "TaskbarOffset").unwrap_or(0),
-        offset_y: prayerbar::util::reg_get_dword(key, "TaskbarOffsetY").unwrap_or(0) as i32,
-        free_x: prayerbar::util::reg_get_dword(key, "WidgetFreeX").unwrap_or(0) as i32,
-        dock: prayerbar::util::reg_get_dword(key, "WidgetDock").unwrap_or(0),
-        order: settings::order(key),
-        look: load_look(key, base),
+        offset: prayerbar::util::reg_get_dword(&key, "TaskbarOffset").unwrap_or(0),
+        offset_y: prayerbar::util::reg_get_dword(&key, "TaskbarOffsetY").unwrap_or(0) as i32,
+        free_x: prayerbar::util::reg_get_dword(&key, "WidgetFreeX").unwrap_or(0) as i32,
+        look: load_look(&key, base),
     })
 }
 
@@ -909,7 +577,6 @@ fn save_layout(key: &str, lay: &Layout) {
         k.set_dword("TaskbarOffset", lay.offset);
         k.set_dword("TaskbarOffsetY", lay.offset_y as u32);
         k.set_dword("WidgetFreeX", lay.free_x as u32);
-        k.set_dword("WidgetDock", lay.dock);
     }
 }
 
@@ -936,22 +603,6 @@ fn recently(cell: &'static std::thread::LocalKey<LastSeen>, read: impl FnOnce() 
     let value = read();
     cell.set(Some((Instant::now(), value)));
     value
-}
-
-/// Start of the charging animation's clock.
-struct ChargeClock(Instant);
-
-impl Default for ChargeClock {
-    fn default() -> Self {
-        ChargeClock(Instant::now())
-    }
-}
-
-impl std::ops::Deref for ChargeClock {
-    type Target = Instant;
-    fn deref(&self) -> &Instant {
-        &self.0
-    }
 }
 
 /// What a widget is rendered for: its taskbar's DPI scale, orientation, and height (horizontal)
@@ -985,37 +636,10 @@ fn lit_pixels(px: &[u32], size: SIZE, s: f32, light: bool) -> Vec<u32> {
 
 thread_local! {
     static APP: RefCell<App> = RefCell::new(App::default());
-    /// Receivers being read by the running quick read.
-    static QUICK_IDS: RefCell<Vec<(u16, u16)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().map(|mut a| f(&mut a)))
-}
-
-/// The time picked on the card's chart for a mouse at `t`: the nearest whole hour (local time)
-/// within 12 hours of now, or now itself.
-fn snap_hour(t: f64, now: u64) -> u64 {
-    let l = prayerbar::dashboard::local(now);
-    let base = now - (l.minute as u64 * 60 + l.second as u64);
-    let (lo, hi) = (now.saturating_sub(12 * 3600), now + 12 * 3600);
-    (-13i64..=13)
-        .map(|k| (base as i64 + k * 3600) as u64)
-        .filter(|h| (lo..=hi).contains(h))
-        .chain(std::iter::once(now))
-        .min_by(|a, b| (*a as f64 - t).abs().total_cmp(&(*b as f64 - t).abs()))
-        .unwrap_or(now)
-}
-
-/// A change of level for the card: "−2%", "+5%", "−0.4%" (tenths below 1 %, with the language's
-/// decimal separator), "±0%".
-fn fmt_change(d: f64) -> String {
-    let a = d.abs();
-    if a < 0.05 {
-        return "±0%".into(); // rounds to 0.0
-    }
-    let num = if a < 0.95 { prayerbar::i18n::decimal(a, 1) } else { format!("{a:.0}") };
-    if d < 0.0 { format!("−{num}%") } else { format!("+{num}%") }
 }
 
 // ---- drawing -----------------------------------------------------------------------------------
@@ -1028,79 +652,6 @@ struct Canvas {
 }
 
 impl Canvas {
-    /// Filled rounded rectangle [x0, x1) x [y0, y1).
-    #[allow(clippy::too_many_arguments)]
-    fn fill_rrect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, c: COLORREF, a: u32) {
-        let r = radius.max(0).min((x1 - x0) / 2).min((y1 - y0) / 2);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let dx = if x < x0 + r {
-                    x0 + r - x
-                } else if x >= x1 - r {
-                    x - (x1 - r - 1)
-                } else {
-                    0
-                };
-                let dy = if y < y0 + r {
-                    y0 + r - y
-                } else if y >= y1 - r {
-                    y - (y1 - r - 1)
-                } else {
-                    0
-                };
-                if dx * dx + dy * dy <= r * r {
-                    self.blend(x, y, c, a);
-                }
-            }
-        }
-    }
-
-    /// Filled circle.
-    fn disc(&mut self, cx: i32, cy: i32, r: i32, c: COLORREF) {
-        let r = r.max(1);
-        for y in cy - r..=cy + r {
-            for x in cx - r..=cx + r {
-                if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r {
-                    self.blend(x, y, c, 255);
-                }
-            }
-        }
-    }
-
-    /// Straight line of thickness `t` (horizontal and vertical lines are what the chart needs).
-    fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, t: i32, c: COLORREF) {
-        let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
-        let half = (t / 2).max(0);
-        for i in 0..=steps {
-            let x = x0 + (x1 - x0) * i / steps;
-            let y = y0 + (y1 - y0) * i / steps;
-            for oy in -half..t - half {
-                for ox in -half..t - half {
-                    self.blend(x + ox, y + oy, c, 255);
-                }
-            }
-        }
-    }
-
-    /// Dashed straight line (the card's forecast): dashes and gaps of `dash` px along it.
-    #[allow(clippy::too_many_arguments)]
-    fn dashed(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, t: i32, c: COLORREF, dash: i32) {
-        let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
-        let dash = dash.max(2);
-        let half = (t / 2).max(0);
-        for i in 0..=steps {
-            if (i / dash) % 2 == 1 {
-                continue;
-            }
-            let x = x0 + (x1 - x0) * i / steps;
-            let y = y0 + (y1 - y0) * i / steps;
-            for oy in -half..t - half {
-                for ox in -half..t - half {
-                    self.blend(x + ox, y + oy, c, 255);
-                }
-            }
-        }
-    }
 
     /// Text mask at (x, y).
     fn draw(&mut self, m: &Mask, x: i32, y: i32, c: COLORREF, alpha: u32) {
@@ -1134,37 +685,6 @@ impl Canvas {
                 if dx * dx + dy * dy <= r * r {
                     self.blend(x, y, c, a);
                 }
-            }
-        }
-    }
-
-    /// Draws a user's full-colour icon: premultiplied ARGB pixels, source-over with `alpha`.
-    fn draw_rgba(&mut self, px: &[u32], w: i32, x: i32, y: i32, alpha: u32) {
-        if w <= 0 || alpha == 0 {
-            return;
-        }
-        let h = (px.len() / w as usize) as i32;
-        for yy in 0..h {
-            for xx in 0..w {
-                let s = px[(yy * w + xx) as usize];
-                let sa = ((s >> 24) & 0xFF) * alpha / 255;
-                if sa == 0 {
-                    continue;
-                }
-                let (dx, dy) = (x + xx, y + yy);
-                if dx < 0 || dy < 0 || dx >= self.w || dy >= self.h {
-                    continue;
-                }
-                let d = &mut self.px[(dy * self.w + dx) as usize];
-                let inv = 255 - sa;
-                let ch = |shift: u32| ((s >> shift) & 0xFF) as u32 * alpha / 255;
-                let (r, g, b) = (
-                    ch(16) + ((*d >> 16) & 0xFF) * inv / 255,
-                    ch(8) + ((*d >> 8) & 0xFF) * inv / 255,
-                    ch(0) + (*d & 0xFF) * inv / 255,
-                );
-                let na = sa + ((*d >> 24) & 0xFF) * inv / 255;
-                *d = na << 24 | r << 16 | g << 8 | b;
             }
         }
     }
@@ -1255,20 +775,6 @@ fn forget_masks() {
 /// `text` in `font` as coverage values.
 fn mask(text: &str, font: HFONT, dark_on_light: bool) -> Mask {
     cached_mask((font.0 as isize, dark_on_light, text.into()), || draw_mask(text, font, dark_on_light))
-}
-
-fn card_age_mask(text: &str, font: HFONT, light: bool, room: i32) -> Option<Mask> {
-    if room <= 0 {
-        return None;
-    }
-    let full = mask(text, font, light);
-    if full.w <= room {
-        return Some(full);
-    }
-    text.char_indices().rev().find_map(|(end, _)| {
-        let clipped = mask(&format!("{}…", text[..end].trim_end()), font, light);
-        (clipped.w <= room).then_some(clipped)
-    })
 }
 
 fn draw_mask(text: &str, font: HFONT, dark_on_light: bool) -> Mask {
@@ -1374,13 +880,6 @@ fn make_font(px: i32, weight: i32, face: &str, fallback: &str, fallback_px: i32)
     unreachable!()
 }
 
-/// Earbuds icon (drawn, no font has one): two buds outlined, `h` px tall. A bud that is not
-/// reported (in its case, or off) is grey, like a sleeping device.
-fn buds_mask(h: i32, left_on: bool, right_on: bool) -> Mask {
-    let n = h.max(8);
-    Mask { w: n, h: n, a: prayerbar::gui::earbuds_icon(n, left_on, right_on) }
-}
-
 /// A premultiplied BGRA image (w x h) scaled by `k` around its centre, box-blurred with radius
 /// `blur` (twice, close to a Gaussian) and faded to `fade`: one frame of a copy popping in.
 fn pop_pixels(src: &[u32], w: usize, h: usize, k: f32, blur: usize, fade: f32) -> Vec<u32> {
@@ -1437,22 +936,6 @@ fn pop_pixels(src: &[u32], w: usize, h: usize, k: f32, blur: usize, fade: f32) -
         .collect()
 }
 
-/// `top` over `bottom` with `gap` px between, both centred.
-fn stack_masks(top: &Mask, bottom: &Mask, gap: i32) -> Mask {
-    let w = top.w.max(bottom.w);
-    let h = top.h + gap + bottom.h;
-    let mut a = vec![0u8; (w * h) as usize];
-    for (m, y0) in [(top, 0), (bottom, top.h + gap)] {
-        let x0 = (w - m.w) / 2;
-        for y in 0..m.h {
-            let src = &m.a[(y * m.w) as usize..((y + 1) * m.w) as usize];
-            let at = ((y0 + y) * w + x0) as usize;
-            a[at..at + m.w as usize].copy_from_slice(src);
-        }
-    }
-    Mask { w, h, a }
-}
-
 /// Bilinear scaling of a mask by `k`.
 fn scale_mask(m: &Mask, k: f32) -> Mask {
     let w = ((m.w as f32 * k).round() as i32).max(1);
@@ -1471,45 +954,6 @@ fn scale_mask(m: &Mask, k: f32) -> Mask {
         }
     }
     Mask { w, h, a }
-}
-
-/// A solid lightning bolt. The font glyph is only an outline and all but disappears at the size
-/// of a taskbar badge, so the shape is drawn from a polygon instead (3x3 subsamples per pixel).
-fn bolt_mask(size: i32) -> Mask {
-    let n = size.max(1);
-    let pts: [(f32, f32); 7] = [(0.58, 0.0), (0.08, 0.56), (0.44, 0.56), (0.22, 1.0), (0.96, 0.40), (0.58, 0.40), (0.82, 0.0)];
-    let inside = |px: f32, py: f32| {
-        let mut hit = false;
-        let mut j = pts.len() - 1;
-        for i in 0..pts.len() {
-            let ((xi, yi), (xj, yj)) = (pts[i], pts[j]);
-            if (yi > py) != (yj > py) {
-                let at = (xj - xi) * (py - yi) / (yj - yi) + xi;
-                if px < at {
-                    hit = !hit;
-                }
-            }
-            j = i;
-        }
-        hit
-    };
-    let mut a = vec![0u8; (n * n) as usize];
-    for y in 0..n {
-        for x in 0..n {
-            let mut hits = 0u32;
-            for sy in 0..3 {
-                for sx in 0..3 {
-                    let px = (x as f32 + (sx as f32 + 0.5) / 3.0) / n as f32;
-                    let py = (y as f32 + (sy as f32 + 0.5) / 3.0) / n as f32;
-                    if inside(px, py) {
-                        hits += 1;
-                    }
-                }
-            }
-            a[(y * n + x) as usize] = (hits * 255 / 9) as u8;
-        }
-    }
-    Mask { w: n, h: n, a }
 }
 
 /// Draws a piece of an item popping in (`p` 0 to 1) or out (1 to 0): it grows from half its size
@@ -1562,501 +1006,24 @@ fn blur_mask(m: &Mask, r: i32, horizontal: bool) -> Mask {
     Mask { w, h, a: a.into_iter().map(|v| v.min(255) as u8).collect() }
 }
 
-/// Segoe Fluent Icons glyphs used for the small connection icons (E702 is the Bluetooth logo;
-/// E71E would show a magnifying glass).
-const GLYPH_WIFI: char = '\u{E701}';
-const GLYPH_BLUETOOTH: char = '\u{E702}';
-const GLYPH_USB: char = '\u{E88E}';
-const GLYPH_HID: char = '\u{E772}';
-
-/// Which single icon stands for the link. LIGHTSPEED is a Logitech transport rather than a Windows
-/// connection: it gets the Wi-Fi icon with a small bolt on it. Cable and Bluetooth still win when
-/// that is how the device is actually read.
-fn connection_badge(via: &str, name: &str, vid: Option<u16>) -> Option<(char, bool)> {
-    let v = via.to_ascii_lowercase();
-    let n = name.to_ascii_lowercase();
-    let icon = if v.contains("bluetooth") {
-        (GLYPH_BLUETOOTH, false)
-    } else if v.contains("wi-fi") || v.contains("wifi") {
-        (GLYPH_WIFI, false)
-    } else if v.contains("usb") {
-        (GLYPH_USB, false)
-    } else if v.contains("hid") {
-        (GLYPH_HID, false)
-    } else if n.contains("lightspeed") || v.contains("logitech") || vid == Some(0x046D) {
-        (GLYPH_WIFI, true)
-    } else if v.contains("2.4") {
-        (GLYPH_WIFI, false)
-    } else {
-        return None;
-    };
-    Some(icon)
-}
-
-/// One grey for every connection: the badge is a hint, not a second colour code.
-const BADGE_GRAY: COLORREF = rgb(150, 150, 150);
-
-/// `top` over `base` at `(x, y)`, taking the stronger alpha of the two.
-fn overlay_mask(base: &Mask, top: &Mask, x: i32, y: i32) -> Mask {
-    let mut a = base.a.clone();
-    for yy in 0..top.h {
-        for xx in 0..top.w {
-            let (tx, ty) = (x + xx, y + yy);
-            if tx < 0 || ty < 0 || tx >= base.w || ty >= base.h {
-                continue;
-            }
-            let i = (ty * base.w + tx) as usize;
-            a[i] = a[i].max(top.a[(yy * top.w + xx) as usize]);
-        }
-    }
-    Mask { w: base.w, h: base.h, a }
-}
-
-/// The icon after the level: one grey glyph, no text, no plate or background.
-fn badge_piece(dev: Option<usize>, via: &str, name: &str, vid: Option<u16>, icon_font: HFONT, light: bool, alpha: u32, gap_after: i32) -> Option<Piece> {
-    let (glyph, bolt) = connection_badge(via, name, vid)?;
-    let mut m = mask(&glyph.to_string(), icon_font, light);
-    if bolt {
-        // Dim the Wi-Fi arcs so the solid bolt is unmistakably the foreground mark.
-        for a in &mut m.a {
-            *a = (*a as f32 * 0.45).round() as u8;
-        }
-        let b = bolt_mask((m.h as f32 * 0.95).round() as i32);
-        m = overlay_mask(&m, &b, (m.w - b.w) / 2, (m.h - b.h) / 2);
-    }
-    if m.a.iter().all(|&a| a == 0) {
-        return None;
-    }
-    let mut p = Piece::new(dev, m, BADGE_GRAY, alpha * 190 / 255, gap_after);
-    p.glow = false;
-    Some(p)
-}
-
-/// Opacity / pop of a badge `ms` after the toggle: eased, and mirrored when hiding.
-fn badge_progress(ms: f32, showing: bool) -> f32 {
-    let p = (ms / BADGE_MS).clamp(0.0, 1.0);
-    let eased = p * p * (3.0 - 2.0 * p);
-    if showing { eased } else { 1.0 - eased }
-}
-
-/// A device's own ICO / PNG on the strip (#476), in place of the built-in glyph.
-fn custom_piece(dev: Option<usize>, path: Option<&str>, max: i32, color: COLORREF, alpha: u32, gap_after: i32) -> Option<Piece> {
-    let sprite = prayerbar::custom_icon::load(path?, max.max(1) as u32)?;
-    Some(rgba_piece(dev, sprite, color, alpha, gap_after))
-}
-
-/// A full-colour piece. Its mask is the image's shape and `color` the colour of its glow.
-fn rgba_piece(dev: Option<usize>, sprite: prayerbar::custom_icon::Sprite, color: COLORREF, alpha: u32, gap_after: i32) -> Piece {
-    let m = Mask { w: sprite.w, h: sprite.h, a: sprite.px.iter().map(|&p| (p >> 24) as u8).collect() };
-    let mut p = Piece::new(dev, m, color, alpha, gap_after);
-    p.rgba = Some(sprite.px);
-    p
-}
-
-/// Premultiplied ARGB pixels of a tinted mask, for composing a custom icon into a ring (#476).
-fn rgba_mask(m: &Mask, color: COLORREF, alpha: u32) -> Vec<u32> {
-    let (r, g, b) = ((color.0 & 0xFF) as u32, ((color.0 >> 8) & 0xFF) as u32, ((color.0 >> 16) & 0xFF) as u32);
-    m.a.iter()
-        .map(|&a| {
-            let a = a as u32 * alpha / 255;
-            a << 24 | (r * a / 255) << 16 | (g * a / 255) << 8 | b * a / 255
-        })
-        .collect()
-}
-
-/// Source-over of premultiplied ARGB pixels at `(x, y)` into a `w`-wide canvas.
-fn overlay_rgba(base: &mut [u32], w: i32, src: &[u32], sw: i32, x: i32, y: i32) {
-    if sw <= 0 {
-        return;
-    }
-    let sh = (src.len() / sw as usize) as i32;
-    for yy in 0..sh {
-        for xx in 0..sw {
-            let s = src[(yy * sw + xx) as usize];
-            let sa = (s >> 24) & 0xFF;
-            if sa == 0 {
-                continue;
-            }
-            let (dx, dy) = (x + xx, y + yy);
-            if dx < 0 || dy < 0 || dx >= w || dy * w + dx >= base.len() as i32 {
-                continue;
-            }
-            let d = &mut base[(dy * w + dx) as usize];
-            let inv = 255 - sa;
-            let ch = |shift: u32| (s >> shift) & 0xFF;
-            let (r, g, b) = (
-                ch(16) + ((*d >> 16) & 0xFF) * inv / 255,
-                ch(8) + ((*d >> 8) & 0xFF) * inv / 255,
-                ch(0) + (*d & 0xFF) * inv / 255,
-            );
-            let na = sa + ((*d >> 24) & 0xFF) * inv / 255;
-            *d = na << 24 | r << 16 | g << 8 | b;
-        }
-    }
-}
-
-/// The pixels of a ring with a user's icon in its middle, fully opaque: the piece's own alpha
-/// dims them once (asleep devices).
-fn compose_ring(base: &Mask, arc: &Mask, sprite: &prayerbar::custom_icon::Sprite, base_color: COLORREF, arc_color: COLORREF) -> Vec<u32> {
-    let d = base.w;
-    let mut px = rgba_mask(base, base_color, 255);
-    overlay_rgba(&mut px, d, &rgba_mask(arc, arc_color, 255), d, 0, 0);
-    overlay_rgba(&mut px, d, &sprite.px, sprite.w, (d - sprite.w) / 2, (d - sprite.h) / 2);
-    px
-}
-
-/// A user's icon inside the battery ring (#476), composed into one full-colour piece.
-fn custom_ring_piece(dev: Option<usize>, path: Option<&str>, d: i32, thick: f32, frac: f32, gap: f32, base_mul: f32, bolt_open: f32, base_color: COLORREF, arc_color: COLORREF, alpha: u32, gap_after: i32) -> Option<Piece> {
-    let sprite = prayerbar::custom_icon::load(path?, (d / 2).max(1) as u32)?;
-    let center = Mask { w: sprite.w, h: sprite.h, a: vec![255; (sprite.w * sprite.h) as usize] };
-    let (base, mut arc) = ring_masks_with(&center, d, thick, frac, gap, base_mul);
-    if bolt_open > 0.0 {
-        let bolt = ring_bolt_mask(&center, d, thick, gap, bolt_open);
-        for (v, a) in arc.a.iter_mut().zip(&bolt.a) {
-            *v = (*v).max(*a);
-        }
-    }
-    let px = compose_ring(&base, &arc, &sprite, base_color, arc_color);
-    let m = Mask { w: d, h: d, a: vec![255; (d * d) as usize] };
-    let mut p = Piece::new(dev, m, COLORREF(0), alpha, gap_after);
-    p.rgba = Some(px);
-    Some(p)
-}
-
+/// The entry's icon: its kind's glyph.
 fn device_icon(d: &DeviceStatus, font: HFONT, light: bool) -> Mask {
-    // The system sensors have drawn icons (no font has all three), as tall as the mouse glyph.
-    if d.is_system() {
-        let n = mask(&DeviceKind::Mouse.glyph().to_string(), font, light).h.max(8);
-        // No font handle is 0: the key cannot meet a text's.
-        return cached_mask((0, false, format!("{:?} {n}", d.kind)), || Mask { w: n, h: n, a: prayerbar::sysmon::icon(d.kind, n) });
-    }
-    if d.kind != DeviceKind::Earbuds {
-        return mask(&d.kind.glyph().to_string(), font, light);
-    }
-    let g = mask(&DeviceKind::Headset.glyph().to_string(), font, light);
-    let (l, r) = d.buds.map(|b| (b.left >= 0, b.right >= 0)).unwrap_or((true, true));
-    // Rows with ink in the headset glyph: the earbuds take the same top and bottom.
-    let ink: Vec<i32> = (0..g.h).filter(|&y| (0..g.w).any(|x| g.a[(y * g.w + x) as usize] > 60)).collect();
-    let (Some(&top), Some(&bottom)) = (ink.first(), ink.last()) else { return buds_mask(g.h, l, r) };
-    let (ink_top, ink_bottom) = prayerbar::gui::EARBUDS_INK;
-    let n = (((bottom - top + 1) as f32) / (ink_bottom - ink_top)).round() as i32;
-    let b = buds_mask(n, l, r);
-    let dy = top - (ink_top * n as f32).round() as i32;
-    let mut a = vec![0u8; (b.w * g.h) as usize];
-    for y in 0..b.h {
-        let ty = y + dy;
-        if (0..g.h).contains(&ty) {
-            a[(ty * b.w) as usize..((ty + 1) * b.w) as usize].copy_from_slice(&b.a[(y * b.w) as usize..((y + 1) * b.w) as usize]);
-        }
-    }
-    Mask { w: b.w, h: g.h, a }
+    mask(&d.kind.glyph().to_string(), font, light)
 }
 
 struct Piece {
-    /// Index of the device this piece belongs to (for hover hit-testing), None for others.
+    /// Index of the entry this piece belongs to (for hover hit-testing), None for others.
     dev: Option<usize>,
     m: Mask,
     color: COLORREF,
     alpha: u32,
     gap_after: i32,
-    /// Part of the piece drawn in another colour (same size as `m`, drawn at the same place):
-    /// earbuds whose two buds are coloured apart, or a ring's filled part.
-    second: Option<(Mask, COLORREF)>,
-    /// Drawn with a soft glow in its colour ("Glowing icon").
-    glow: bool,
-    /// A user-chosen full-colour icon instead of a tinted mask (#476).
-    rgba: Option<Vec<u32>>,
-    /// A device drawn as one picture (an earbuds layout): the compact style leaves it as it is.
-    whole: bool,
-}
-
-/// A part of such a picture: mask, x, y (from the picture's middle line), colour, strength 0..255.
-type BudsLayer = (Mask, i32, i32, COLORREF, u32);
-
-/// One bud of the drawn earbuds icon (they are mirror images, side by side), without the blank
-/// columns around it.
-/// Earbuds with both buds read, as a single battery at the lower of the two levels.
-fn lowest_bud(d: &DeviceStatus) -> Option<DeviceStatus> {
-    let b = d.buds.filter(|b| d.kind == DeviceKind::Earbuds && b.left >= 0 && b.right >= 0)?;
-    Some(DeviceStatus { percent: b.left.min(b.right), buds: None, ..d.clone() })
-}
-
-fn half_mask(m: &Mask, right: bool) -> Mask {
-    let (from, to) = if right { (m.w / 2, m.w) } else { (0, m.w / 2) };
-    let inked = |x: i32| (0..m.h).any(|y| m.a[(y * m.w + x) as usize] > 0);
-    let x0 = (from..to).find(|&x| inked(x)).unwrap_or(from);
-    let x1 = (from..to).rev().find(|&x| inked(x)).map_or(to, |x| x + 1);
-    let w = (x1 - x0).max(1);
-    let a = (0..m.h).flat_map(|y| (x0..x0 + w).map(move |x| (x, y))).map(|(x, y)| m.a[(y * m.w + x.min(m.w - 1)) as usize]).collect();
-    Mask { w, h: m.h, a }
-}
-
-/// A battery bar with rounded ends.
-fn bar_mask(w: i32, h: i32) -> Mask {
-    let (w, h) = (w.max(1), h.max(1));
-    let r = h as f32 / 2.0;
-    let a = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .map(|(x, y)| {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let dx = px - px.clamp(r, (w as f32 - r).max(r));
-            ((r - dx.hypot(py - r) + 0.5).clamp(0.0, 1.0) * 255.0) as u8
-        })
-        .collect();
-    Mask { w, h, a }
 }
 
 impl Piece {
     fn new(dev: Option<usize>, m: Mask, color: COLORREF, alpha: u32, gap_after: i32) -> Self {
-        Piece { dev, m, color, alpha, gap_after, second: None, glow: false, rgba: None, whole: false }
+        Piece { dev, m, color, alpha, gap_after }
     }
-
-    /// Several coloured masks as one picture.
-    fn block(dev: Option<usize>, layers: &[BudsLayer], alpha: u32, gap_after: i32) -> Self {
-        let w = layers.iter().map(|l| l.1 + l.0.w).max().unwrap_or(1).max(1);
-        let top = layers.iter().map(|l| l.2).min().unwrap_or(0);
-        let h = (layers.iter().map(|l| l.2 + l.0.h).max().unwrap_or(1) - top).max(1);
-        let mut cv = Canvas { w, h, px: vec![0; (w * h) as usize] };
-        for (m, x, y, color, strength) in layers {
-            cv.draw(m, *x, y - top, *color, *strength);
-        }
-        let a = cv.px.iter().map(|p| (p >> 24) as u8).collect();
-        Piece { rgba: Some(cv.px), whole: true, ..Piece::new(dev, Mask { w, h, a }, COLORREF(0), alpha, gap_after) }
-    }
-
-    /// The piece's masks with their colours.
-    fn layers(&self) -> impl Iterator<Item = (&Mask, COLORREF)> {
-        std::iter::once((&self.m, self.color)).chain(self.second.as_ref().map(|(m, c)| (m, *c)))
-    }
-
-    /// The same piece in two colours: `first` before column (or row) `at`, `second` from it on.
-    fn split(dev: Option<usize>, m: Mask, at: i32, rows: bool, colors: (COLORREF, COLORREF), alpha: u32, gap_after: i32) -> Self {
-        if colors.0 == colors.1 {
-            return Piece::new(dev, m, colors.0, alpha, gap_after);
-        }
-        let (a, b) = split_mask(&m, at, rows);
-        Piece { dev, m: a, color: colors.0, alpha, gap_after, second: Some((b, colors.1)), glow: false, rgba: None, whole: false }
-    }
-}
-
-/// Ring style: a `d` square with the ring (only the part above `percent`, faint) and `icon` in its
-/// middle, and a second with the ring's part filled clockwise from the top up to `percent`.
-#[cfg(test)]
-fn ring_masks(icon: &Mask, d: i32, thick: f32, percent: i32) -> (Mask, Mask) {
-    ring_masks_with(icon, d, thick, percent.clamp(0, 100) as f32 / 100.0, 0.0, 1.0)
-}
-
-/// The icon stays on whole pixels (placed by its ink, since glyphs sit off-centre in their font
-/// cell); the ring is centred on that same ink to a fraction of a pixel. Shared with the bolt so
-/// both land on the same centre.
-fn ring_geometry(icon: &Mask, d: i32) -> (f32, f32, i32, i32) {
-    let (mut x0, mut y0, mut x1, mut y1) = (icon.w, icon.h, -1, -1);
-    for yy in 0..icon.h {
-        for xx in 0..icon.w {
-            if icon.a[(yy * icon.w + xx) as usize] > 8 {
-                (x0, y0, x1, y1) = (x0.min(xx), y0.min(yy), x1.max(xx), y1.max(yy));
-            }
-        }
-    }
-    let half = d as f32 / 2.0;
-    let (mx, my) = if x1 >= x0 { ((x0 + x1 + 1) as f32 / 2.0, (y0 + y1 + 1) as f32 / 2.0) } else { (icon.w as f32 / 2.0, icon.h as f32 / 2.0) };
-    let (ox, oy) = ((half - mx).round() as i32, (half - my).round() as i32);
-    (ox as f32 + mx, oy as f32 + my, ox, oy)
-}
-
-/// Hover=3 was the old "Card on click" choice. It is now a separate setting, so the old value
-/// simply means the ordinary hover card.
-fn hover_card_mode(mode: settings::HoverMode) -> settings::HoverMode {
-    if mode == settings::HoverMode::Click { settings::HoverMode::Card } else { mode }
-}
-
-/// "Card on click" moves the card (and the short tooltip) out of hover: passing the mouse over
-/// the device must not open anything.
-fn hover_shows_popup(mode: settings::HoverMode, card_click: bool) -> bool {
-    !card_click && hover_card_mode(mode) != settings::HoverMode::Off
-}
-
-/// A card opened by hover always closes when the mouse leaves. A clicked card does too, unless its
-/// setting asks for the Control Center behaviour (it then waits for a click elsewhere).
-fn closes_when_away(pinned: bool, mode: settings::CardDismiss) -> bool {
-    !pinned || mode == settings::CardDismiss::Away
-}
-
-/// Map a battery level onto the part of the circle that is still visible after the top `gap` is
-/// opened: 87% means 87% of the *remaining* ring, not 87% of the whole circle.
-fn ring_fill_fraction(level: f32, gap: f32) -> f32 {
-    let gap = gap.clamp(0.0, 0.5);
-    gap / 2.0 + level.clamp(0.0, 1.0) * (1.0 - gap)
-}
-
-/// The same ring, with `frac` of the circle filled and `gap` (a fraction of the circle, centred on
-/// the top) removed. The ends of the *filled* arc get round caps, so opening it looks like the arc
-/// is being pushed apart rather than cut off. `base_mul` fades the faint unfilled remainder out
-/// while on power, so a 30% device does not keep looking like a whole circle.
-fn ring_masks_with(icon: &Mask, d: i32, thick: f32, frac: f32, gap: f32, base_mul: f32) -> (Mask, Mask) {
-    let n = (d * d).max(0) as usize;
-    let (mut base, mut arc) = (vec![0u8; n], vec![0u8; n]);
-    let (cx, cy, ox, oy) = ring_geometry(icon, d);
-    // Every ring the same size; half a pixel of room for its centre to move.
-    let half = d as f32 / 2.0;
-    let ro = half - 1.0;
-    let ri = ro - thick;
-    let frac = frac.clamp(0.0, 1.0);
-    let gap = gap.clamp(0.0, 0.5);
-    for y in 0..d {
-        for x in 0..d {
-            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            let r = (dx * dx + dy * dy).sqrt();
-            let cover = (ro - r + 0.5).clamp(0.0, 1.0) * (r - ri + 0.5).clamp(0.0, 1.0);
-            if cover <= 0.0 {
-                continue;
-            }
-            // 0 at the top, growing clockwise.
-            let mut turn = dx.atan2(-dy) / std::f32::consts::TAU;
-            if turn < 0.0 {
-                turn += 1.0;
-            }
-            if gap > 0.0 && (turn < gap / 2.0 || turn > 1.0 - gap / 2.0) {
-                continue; // the top segment moves aside
-            }
-            let i = (y * d + x) as usize;
-            if turn <= frac && frac > 0.0 {
-                arc[i] = (cover * 255.0) as u8;
-            } else {
-                base[i] = (cover * 255.0 * 0.28 * base_mul.clamp(0.0, 1.0)) as u8;
-            }
-        }
-    }
-    if gap > 0.0 && frac > gap / 2.0 {
-        // Round caps only where the filled arc actually begins and ends. A cap at the left end of
-        // the gap would put bright pixels on the unfilled side of a 30% ring.
-        let (rm, cap) = ((ro + ri) / 2.0, (thick / 2.0).max(0.5));
-        let last = frac.min(1.0 - gap / 2.0);
-        for turn in [gap / 2.0, last] {
-            let a = turn * std::f32::consts::TAU;
-            let (ex, ey) = (cx + a.sin() * rm, cy - a.cos() * rm);
-            for y in 0..d {
-                for x in 0..d {
-                    let dist = ((x as f32 + 0.5 - ex).powi(2) + (y as f32 + 0.5 - ey).powi(2)).sqrt();
-                    let cover = (cap - dist + 0.5).clamp(0.0, 1.0);
-                    if cover > 0.0 {
-                        let i = (y * d + x) as usize;
-                        arc[i] = arc[i].max((cover * 255.0) as u8);
-                    }
-                }
-            }
-        }
-    }
-    for yy in 0..icon.h {
-        for xx in 0..icon.w {
-            let (tx, ty) = (ox + xx, oy + yy);
-            if (0..d).contains(&tx) && (0..d).contains(&ty) {
-                let i = (ty * d + tx) as usize;
-                base[i] = base[i].max(icon.a[(yy * icon.w + xx) as usize]);
-            }
-        }
-    }
-    (Mask { w: d, h: d, a: base }, Mask { w: d, h: d, a: arc })
-}
-
-/// The solid charging bolt in the gap at the top of a ring. It uses the ring's own centre and the
-/// same angle as the removed arc, so it lands exactly in the opening; `open` fades it in / out.
-fn ring_bolt_mask(icon: &Mask, d: i32, thick: f32, gap: f32, open: f32) -> Mask {
-    let size = ((d as f32 * 0.30).round() as i32).max(5);
-    let drawn = bolt_mask(size);
-    // The bolt is slanted, so its font-free polygon is not centred in its cell. Crop to the ink
-    // and centre *that*, otherwise it looks shifted to one side of the gap.
-    let (mut bx0, mut by0, mut bx1, mut by1) = (size, size, -1, -1);
-    for y in 0..size {
-        for x in 0..size {
-            if drawn.a[(y * size + x) as usize] > 8 {
-                (bx0, by0, bx1, by1) = (bx0.min(x), by0.min(y), bx1.max(x), by1.max(y));
-            }
-        }
-    }
-    let raw = if bx1 >= bx0 {
-        let (w, h) = (bx1 - bx0 + 1, by1 - by0 + 1);
-        let mut a = Vec::with_capacity((w * h) as usize);
-        for y in by0..=by1 {
-            a.extend_from_slice(&drawn.a[(y * size + bx0) as usize..=(y * size + bx1) as usize]);
-        }
-        Mask { w, h, a }
-    } else {
-        return Mask { w: d, h: d, a: vec![0; (d * d).max(0) as usize] };
-    };
-    let mut a = vec![0u8; (d * d).max(0) as usize];
-    let (cx, cy, _, _) = ring_geometry(icon, d);
-    let rm = (d as f32 / 2.0 - 1.0) - thick / 2.0;
-    // Middle of the removed segment, then centre the bolt's ink there on x and y.
-    let gy = cy - rm * (gap * std::f32::consts::PI).cos() - (d as f32 * 0.07).round() - 1.0;
-    let x0 = (cx - raw.w as f32 / 2.0).round() as i32;
-    // One pixel above the cell is allowed: the top of the bolt is its thinnest tip, so clipping
-    // that row is what actually lifts the visible bolt by 1 px at 100% DPI (where a plain 0 clamp
-    // kept it pinned to the top edge).
-    let y0 = (gy - raw.h as f32 / 2.0).round().clamp(-1.0, (d - raw.h) as f32) as i32;
-    for yy in 0..raw.h {
-        for xx in 0..raw.w {
-            let (tx, ty) = (x0 + xx, y0 + yy);
-            if tx < 0 || ty < 0 || tx >= d || ty >= d {
-                continue;
-            }
-            a[(ty * d + tx) as usize] = (raw.a[(yy * raw.w + xx) as usize] as f32 * open).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-    Mask { w: d, h: d, a }
-}
-
-/// The soft glow around a piece ("Glowing icon"): `m` blurred both ways by `r` and made brighter.
-/// It is `2 r` wider and higher than `m`.
-fn glow_mask(m: &Mask, r: i32) -> Mask {
-    let g = blur_mask(&blur_mask(m, r, true), r, false);
-    Mask { w: g.w, h: g.h, a: g.a.into_iter().map(|v| (v as u32 * 2).min(255) as u8).collect() }
-}
-
-/// Charging animation: a band of `color` light passing over `from..to` (along x, or y when
-/// `vertical`) of what is drawn in `cv`, `t` (0 to 1) of the way.
-fn charge_sweep(cv: &mut Canvas, from: i32, to: i32, vertical: bool, color: COLORREF, t: f32) {
-    let band = ((to - from) as f32 * 0.35).max(6.0);
-    let pos = from as f32 - band + (to - from) as f32 * t + 2.0 * band * t;
-    let (r, g, b) = split(color);
-    let (w, h) = (cv.w, cv.h);
-    for y in 0..h {
-        for x in 0..w {
-            let along = if vertical { y } else { x };
-            if along < from || along >= to {
-                continue;
-            }
-            let d = (along as f32 + 0.5 - pos) / band;
-            let f = (-d * d).exp() * 0.85;
-            if f < 0.02 {
-                continue;
-            }
-            let p = &mut cv.px[(y * w + x) as usize];
-            let a = (*p >> 24) & 0xFF;
-            if a < 8 {
-                continue;
-            }
-            let mix = |cur: u32, tint: u8| ((cur as f32) * (1.0 - f) + (tint as u32 * a / 255) as f32 * f).round().min(a as f32) as u32;
-            *p = a << 24 | mix((*p >> 16) & 0xFF, r) << 16 | mix((*p >> 8) & 0xFF, g) << 8 | mix(*p & 0xFF, b);
-        }
-    }
-}
-
-/// Two masks of `m`'s size: the ink before column (or row) `at`, and the ink from it on.
-fn split_mask(m: &Mask, at: i32, rows: bool) -> (Mask, Mask) {
-    let mut a = m.a.clone();
-    let mut b = m.a.clone();
-    for y in 0..m.h {
-        for x in 0..m.w {
-            let i = (y * m.w + x) as usize;
-            if (if rows { y } else { x }) < at {
-                b[i] = 0;
-            } else {
-                a[i] = 0;
-            }
-        }
-    }
-    (Mask { w: m.w, h: m.h, a }, Mask { w: m.w, h: m.h, a: b })
 }
 
 /// Every font the strip and the card draw with, for one DPI scale (creating a font and checking
@@ -2064,10 +1031,7 @@ fn split_mask(m: &Mask, at: i32, rows: bool) -> (Mask, Mask) {
 struct Fonts {
     scale: f32,
     icons: HFONT,
-    bolt: HFONT,
     text: HFONT,
-    badge: HFONT,
-    badge_icon: HFONT,
     card_icon: HFONT,
     card_name: HFONT,
     card_big: HFONT,
@@ -2080,10 +1044,7 @@ impl Fonts {
         Fonts {
             scale: s,
             icons: make_font(px(16.0), 400, "Segoe Fluent Icons", "Segoe MDL2 Assets", 0),
-            bolt: make_font(px(11.0), 400, "Segoe Fluent Icons", "Segoe MDL2 Assets", 0),
             text: make_font(px(13.0), 400, "Segoe UI Variable Text", "Segoe UI", px(12.0)),
-            badge: make_font(px(9.0), 600, "Segoe UI Variable Text", "Segoe UI", px(8.0)),
-            badge_icon: make_font(px(10.0), 400, "Segoe Fluent Icons", "Segoe MDL2 Assets", 0),
             card_icon: make_font(px(16.0), 400, "Segoe Fluent Icons", "Segoe MDL2 Assets", 0),
             card_name: make_font(px(15.0), 600, "Segoe UI Variable Text", "Segoe UI", 0),
             card_big: make_font(px(30.0), 600, "Segoe UI Variable Display", "Segoe UI", 0),
@@ -2095,7 +1056,7 @@ impl Fonts {
 impl Drop for Fonts {
     fn drop(&mut self) {
         forget_masks();
-        for f in [self.icons, self.bolt, self.text, self.badge, self.badge_icon, self.card_icon, self.card_name, self.card_big, self.card_small] {
+        for f in [self.icons, self.text, self.card_icon, self.card_name, self.card_big, self.card_small] {
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(f.0));
             }
@@ -2112,9 +1073,9 @@ impl App {
         }
     }
 
-    /// Device `i` of the strip (connected devices in strip order), without copying the list.
+    /// Entry `i` of the strip.
     fn visible_at(&self, i: usize) -> Option<&DeviceStatus> {
-        self.order.iter().filter_map(|k| self.devices.get(k)).map(|t| &t.status).filter(|s| s.connected && !self.pool_hidden.contains(&s.key)).nth(i)
+        self.devices.get(i)
     }
 
     fn scale(&self) -> f32 {
@@ -2122,58 +1083,39 @@ impl App {
         if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
 
-    /// Connected devices shown on the taskbar ("Show on the taskbar" not turned off).
-    fn visible(&self) -> Vec<DeviceStatus> {
-        self.connected().into_iter().filter(|s| !self.hidden.contains(&s.key)).collect()
-    }
-
-    /// Every connected device, hidden ones too (the right-click menu lists them all).
-    fn connected(&self) -> Vec<DeviceStatus> {
-        self.order.iter().filter_map(|k| self.devices.get(k)).map(|t| t.status.clone()).filter(|s| s.connected).collect()
+    /// Reads the entries again and draws the strip (at start and on TIMER_POLL).
+    fn refresh(&mut self) {
+        self.devices = entries();
+        self.card_cache.clear();
+        if self.fallback {
+            self.sync_tray();
+        } else {
+            self.paint();
+        }
     }
 
     /// Renders the strip and hands it to the layered window.
     fn paint(&mut self) {
-        if self.badge_at.is_some_and(|(at, _)| at.elapsed().as_secs_f32() * 1000.0 >= BADGE_MS) {
-            self.badge_at = None;
-        }
         if self.crowded && !self.fallback {
             self.sync_tray();
         }
         if self.fallback {
             self.sync_tray();
             // Nothing is drawn: the animation frames stop once their time is up.
-            self.sync_ring_charge_timer();
+            self.sync_level_timer();
             return;
         }
         if self.strip.0.is_null() {
             return;
         }
         self.painted_for = self.render_target();
-        // What no shown widget has is left out; each widget then leaves out its own hidden ones.
-        let mut hidden = (!self.primary_hidden).then(|| self.hidden.clone());
-        for (_, strip) in self.mirrors.clone() {
-            let own = if self.own_layout(strip) { self.layout_of(strip).look.hidden } else { self.hidden.clone() };
-            hidden = Some(match hidden {
-                Some(h) => h.intersection(&own).cloned().collect(),
-                None => own,
-            });
-        }
-        self.pool_hidden = hidden.unwrap_or_else(|| self.hidden.clone());
-        let devices: Vec<DeviceStatus> = self.connected().into_iter().filter(|s| !self.pool_hidden.contains(&s.key)).collect();
-        let items = self.strip_items(&devices);
-        if std::mem::take(&mut self.reordered) {
-            self.mv.reordered = true;
-            for v in self.views.values_mut() {
-                v.reordered = true;
-            }
-        }
+        let want = self.devices.iter().map(|d| (d.key.clone(), Some(d.clone()))).collect();
+        let items = arrive_and_leave(&mut self.shown, &mut self.presence, want);
         // The main taskbar's widget.
         let target = self.bar_target(self.taskbar);
         let mut mv = std::mem::take(&mut self.mv);
         let before = mv.size;
-        let list = self.widget_items(&items, &self.hidden);
-        self.render(&mut mv, &list, target, self.strip);
+        self.render(&mut mv, &items, target, self.strip);
         let resized = before != mv.size;
         self.mv = mv;
         if !self.popping(self.strip) {
@@ -2181,8 +1123,7 @@ impl App {
         }
         // Every copy on another monitor: rendered for its own taskbar.
         let copies: Vec<(HWND, HWND)> = self.mirrors.iter().chain(self.parked.iter()).copied().collect();
-        let sensors = self.sensor_strips.clone();
-        self.views.retain(|k, _| copies.iter().chain(sensors.iter()).any(|c| c.1.0 as isize == *k));
+        self.views.retain(|k, _| copies.iter().any(|c| c.1.0 as isize == *k));
         let mut grown = Vec::new();
         for (bar, strip) in copies {
             let key = strip.0 as isize;
@@ -2191,21 +1132,19 @@ impl App {
             let before = v.size;
             let mut target = self.bar_target(bar);
             if own {
-                // Its own place and order ("Mirror other widgets" off).
+                // Its own place and look ("Mirror other widgets" off).
                 if v.lay.is_none() {
                     v.lay = Some(load_layout(bar, &self.main_look()).unwrap_or_else(|| self.main_layout()));
                 }
                 let lay = v.lay.clone().unwrap_or_default();
                 target.shift_y = lay.offset_y as f32;
-                let mut order = self.order.clone();
-                settings::apply_order(&mut order, &lay.order);
-                let mut list = self.widget_items(&items, &lay.look.hidden);
-                list.sort_by_key(|it| order.iter().position(|k| *k == it.key).unwrap_or(usize::MAX));
-                self.with_look(&lay.look, |a| a.render(&mut v, &list, target, strip));
+                let main = self.main_look().switches();
+                [self.compact, self.background] = lay.look.switches();
+                self.render(&mut v, &items, target, strip);
+                [self.compact, self.background] = main;
             } else {
                 v.lay = None;
-                let list = self.widget_items(&items, &self.hidden);
-                self.render(&mut v, &list, target, strip);
+                self.render(&mut v, &items, target, strip);
             }
             let resized = before != v.size;
             self.views.insert(key, v);
@@ -2216,13 +1155,9 @@ impl App {
                 self.push(strip);
             }
         }
-        self.paint_sensors();
         self.sync_slide_timer();
-        self.sync_charge_timer();
-        self.prune_ring_charge();
-        self.sync_ring_charge_timer();
-        self.sync_badge_timer();
-        let animating = self.drag.is_some() || self.sliding() || !self.presence.is_empty() || self.y_glide.is_some() || self.charging_shown() || self.ring_charge_animating() || self.levels_changing() || self.appearing() || self.badge_at.is_some();
+        self.sync_level_timer();
+        let animating = !self.presence.is_empty() || self.y_glide.is_some() || self.levels_changing();
         if resized || !animating {
             self.last_place.2 = -1; // force a reposition with the new width
             self.place();
@@ -2232,157 +1167,6 @@ impl App {
         for i in 0..self.mirrors.len() {
             if !animating || grown.contains(&self.mirrors[i].1) {
                 self.place_mirror_at(i);
-            }
-        }
-        // A devices' widget that changed size moves the sensors' one beside it at once.
-        if (resized || !grown.is_empty()) && self.drag.is_none() {
-            for (bar, strip) in self.sensor_strips.clone() {
-                self.place_widget(bar, strip);
-            }
-        }
-    }
-
-    /// The items of one widget: all but its hidden devices, and the "no devices found" glyph
-    /// when that leaves none.
-    fn widget_items(&self, items: &[Item], hidden: &HashSet<String>) -> Vec<Item> {
-        let mut list: Vec<Item> = items.iter().filter(|it| it.dev.is_none() || !hidden.contains(&it.key)).cloned().collect();
-        if self.loaded && !self.hide_empty && list.iter().all(|it| it.dev.is_none() && it.key != NONE_KEY) {
-            list.insert(0, Item { key: NONE_KEY.into(), dev: None, vis: None, f: 1.0, p: 1.0 });
-        }
-        list
-    }
-
-    /// The sensors the widget on `bar` shows, in its order.
-    fn sensor_list(&self, bar: HWND) -> Vec<DeviceStatus> {
-        let look = self.look_for_bar(bar);
-        if !look.sensors {
-            return Vec::new();
-        }
-        let mut list: Vec<DeviceStatus> = self.sensors.iter().map(|s| s.status.clone()).filter(|s| !look.hidden.contains(&s.key)).collect();
-        let order = self.sensor_layout(bar).order;
-        list.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
-        list
-    }
-
-    /// Device `i` of the widget in `strip` (its hit ranges count that way).
-    fn strip_device(&self, strip: HWND, i: usize) -> Option<DeviceStatus> {
-        if self.is_sensor(strip) { self.sensor_list(self.bar_of(strip)).into_iter().nth(i) } else { self.visible_at(i).cloned() }
-    }
-
-    /// Renders the sensors' widgets, each for its own taskbar and in that taskbar's look.
-    fn paint_sensors(&mut self) {
-        for (bar, strip) in self.sensor_strips.clone() {
-            let want = self.sensor_list(bar).into_iter().map(|d| (d.key.clone(), Some(d))).collect();
-            let key = strip.0 as isize;
-            let mut v = self.views.remove(&key).unwrap_or_default();
-            let before = v.size;
-            let items = arrive_and_leave(&mut v.shown, &mut v.presence, want);
-            if items.is_empty() {
-                // Turned off or all hidden: the last one has popped out.
-                v.px.clear();
-                v.hits.clear();
-                v.size = SIZE::default();
-                if unsafe { IsWindowVisible(strip).as_bool() } {
-                    if self.tip_on == strip {
-                        self.hide_tip();
-                    }
-                    unsafe {
-                        let _ = ShowWindow(strip, SW_HIDE);
-                    }
-                }
-            } else {
-                let mut target = self.bar_target(bar);
-                target.shift_y = self.sensor_layout(bar).offset_y as f32;
-                let look = self.look_for_bar(bar);
-                self.with_look(&look, |a| a.render(&mut v, &items, target, strip));
-            }
-            let resized = before != v.size;
-            self.views.insert(key, v);
-            // A new size: its placement gives it the image together with its new place.
-            if !resized && !self.popping(strip) {
-                self.push(strip);
-            } else if self.drag.is_none() {
-                self.place_widget(bar, strip);
-            }
-        }
-        self.sync_slide_timer();
-        self.sync_ring_charge_timer();
-    }
-
-    /// Some sensor is appearing or leaving.
-    fn appearing(&self) -> bool {
-        self.views.values().any(|v| !v.presence.is_empty())
-    }
-
-    /// Reads the sensors while some widget shows them.
-    fn sync_sensor_thread(&mut self) {
-        let on = !self.icons_mode
-            && (self.sys_enabled || self.mirrors.iter().chain(self.parked.iter()).any(|m| self.look_for_bar(m.0).sensors));
-        prayerbar::sysmon::set_enabled(on);
-        if !on {
-            self.sensors.clear();
-            self.sensor_log.clear();
-        }
-    }
-
-    /// Keeps a sensors' widget on every taskbar that shows the sensors.
-    fn sync_sensor_strips(&mut self) {
-        if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let mut bars: Vec<HWND> = Vec::new();
-        if !self.fallback && !self.strip.0.is_null() {
-            if !self.primary_hidden {
-                bars.push(self.taskbar);
-            }
-            bars.extend(self.mirrors.iter().map(|m| m.0));
-            // One turned off stays until its sensors have popped out.
-            bars.retain(|&b| {
-                self.look_for_bar(b).sensors || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
-            });
-        }
-        // On the main taskbar a child of it, like the devices' widget: it goes behind a game with
-        // the taskbar and comes back with it. As a window of its own it flashed over the game and
-        // stayed away when the taskbar came up. A segmented taskbar would cut a child off. On the
-        // others only while they hide themselves, like the devices' copies there.
-        let (taskbar, popup, hides) = (self.taskbar, self.strip_popup, taskbar_autohides());
-        let child = |bar: HWND| (if bar == taskbar { !popup } else { hides }) && !segmented(bar);
-        for (bar, strip) in std::mem::take(&mut self.sensor_strips) {
-            if bars.contains(&bar) && (strip_on(bar, strip, child(bar)) || (strip_on(bar, strip, true) && slid_away(bar))) {
-                self.sensor_strips.push((bar, strip));
-            } else {
-                self.drop_sensor_strip(strip);
-            }
-        }
-        let mut added = false;
-        for bar in bars {
-            if !self.sensor_strips.iter().any(|m| m.0 == bar)
-                && let Some(strip) = (if child(bar) { create_strip(bar) } else { create_copy(bar) })
-            {
-                self.sensor_strips.push((bar, strip));
-                added = true;
-            }
-        }
-        self.sync_sensor_thread();
-        if added {
-            self.paint_sensors();
-        }
-        for (bar, strip) in self.sensor_strips.clone() {
-            self.place_widget(bar, strip);
-        }
-    }
-
-    fn drop_sensor_strip(&mut self, strip: HWND) {
-        if self.tip_on == strip || self.card_pinned.as_ref().is_some_and(|p| p.1 == strip) {
-            self.hide_tip();
-        }
-        self.mirror_in.retain(|(h, _, _)| *h != strip);
-        self.mirror_glides.borrow_mut().retain(|g| g.0 != strip);
-        self.views.remove(&(strip.0 as isize));
-        self.squeezed.borrow_mut().remove(&(strip.0 as isize));
-        if is_our_strip(strip) {
-            unsafe {
-                let _ = DestroyWindow(strip);
             }
         }
     }
@@ -2400,9 +1184,9 @@ impl App {
         Target { s, vertical, extent: if vertical { w } else { h }, shift_y: self.shown_offset_y() }
     }
 
-    /// The fonts of the strip (icons, bolt, text, connection icon) for DPI scale `s`.
-    fn strip_fonts(&mut self, s: f32) -> (HFONT, HFONT, HFONT, HFONT) {
-        let all = |f: &Fonts| (f.icons, f.bolt, f.text, f.badge_icon);
+    /// The fonts of the strip (icons, text) for DPI scale `s`.
+    fn strip_fonts(&mut self, s: f32) -> (HFONT, HFONT) {
+        let all = |f: &Fonts| (f.icons, f.text);
         if s == self.scale() {
             self.ensure_fonts();
             return self.fonts.as_ref().map(all).unwrap_or_default();
@@ -2414,16 +1198,6 @@ impl App {
             self.fonts_more.push(Fonts::new(s));
         }
         self.fonts_more.iter().find(|f| f.scale == s).map(all).unwrap_or_default()
-    }
-
-    /// Icon font of the ring style for DPI scale `s` (kept per scale).
-    fn ring_font(&mut self, s: f32) -> HFONT {
-        if let Some(&(_, f)) = self.ring_fonts.iter().find(|(k, _)| *k == s) {
-            return f;
-        }
-        let f = make_font((13.0 * s).round() as i32, 400, "Segoe Fluent Icons", "Segoe MDL2 Assets", 0);
-        self.ring_fonts.push((s, f));
-        f
     }
 
     /// The mask of the level `text` (of the value `value`), its changed digits sliding in.
@@ -2448,381 +1222,44 @@ impl App {
     /// Some level is still on its way to a new value.
     fn levels_changing(&self) -> bool {
         let now = Instant::now();
-        self.digits.values().any(|c| c.going(now)) || self.rings.values().any(|c| c.going(now))
+        self.digits.values().any(|c| c.going(now))
     }
 
-    /// No device's level or ring is on its way.
-    fn only_sensors_moving(&self) -> bool {
-        let now = Instant::now();
-        self.ring_charge.is_empty() && only_sensors_move(&self.digits, now) && only_sensors_move(&self.rings, now)
-    }
-
-    /// One frame of levels on their way. The sensors change every two seconds: while only theirs
-    /// are moving, only their widgets are drawn again.
-    fn paint_levels(&mut self) {
-        self.level_frame = true;
-        if self.only_sensors_moving() {
-            self.paint_sensors();
-        } else {
-            self.paint();
+    /// TIMER_LEVEL runs while some level text slides to a new value.
+    fn sync_level_timer(&self) {
+        unsafe {
+            if self.levels_changing() {
+                SetTimer(Some(self.main), TIMER_LEVEL, 15, None);
+            } else {
+                let _ = KillTimer(Some(self.main), TIMER_LEVEL);
+            }
         }
-        self.level_frame = false;
     }
 
-    fn dev_look(&mut self, key: &str) -> DevLook {
-        if self.level_frame
-            && let Some(l) = self.dev_looks.get(key)
-        {
-            return l.clone();
-        }
-        let l = DevLook {
-            threshold: settings::threshold(SETTINGS_KEY, key),
-            red_icon: settings::red_icon(SETTINGS_KEY, key),
-            glow: settings::glow(SETTINGS_KEY, key),
-            color: settings::icon_color(SETTINGS_KEY, key),
-            icon: settings::icon_file(SETTINGS_KEY, key),
-            buds: settings::buds_style(SETTINGS_KEY, key),
-        };
-        self.dev_looks.insert(key.to_string(), l.clone());
-        l
-    }
-
-    /// The pieces of every item (icon, level, bolt) drawn for DPI scale `s`.
-    /// Earbuds with both buds out in a layout of the device menu: the layers of their one picture.
-    /// `colors` = (normal, icon's own); `low` per bud. In ring style: a ring for each bud.
-    fn buds_layers(
-        &mut self,
-        d: &DeviceStatus,
-        style: settings::BudsStyle,
-        low: (bool, bool),
-        band: [Option<COLORREF>; 2],
-        own: COLORREF,
-        s: f32,
-    ) -> Vec<BudsLayer> {
-        use settings::BudsStyle;
-        let Some(b) = d.buds else { return Vec::new() };
+    /// The pieces of every item (icon, then its text) drawn for DPI scale `s`.
+    fn pieces(&mut self, items: &[Item], s: f32) -> Vec<Piece> {
         let px = |v: f32| (v * s).round() as i32;
         let light = self.light;
         let fg = if light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
-        let red = ui::low_color(light);
-        let (icons, _, text, _) = self.strip_fonts(s);
-        let ring = self.ring;
-        let font = if ring { self.ring_font(s) } else { icons };
-        let full = device_icon(d, font, light);
-        let sides = [("L", b.left, b.left_charging, low.0), ("R", b.right, b.right_charging, low.1)];
-        // "Colour by level" decides when it is on; otherwise red when low.
-        let level_tint = |n: usize, low: bool, normal: COLORREF| band[n].unwrap_or(if low { red } else { normal });
-        let bar_color = |n: usize, level: i32, low: bool| {
-            if let Some(c) = band[n] {
-                c
-            } else if low {
-                red
-            } else if level <= 30 {
-                if light { rgb(190, 130, 0) } else { rgb(255, 205, 60) }
-            } else {
-                ui::charging_color(light)
-            }
-        };
-        let mut out: Vec<BudsLayer> = Vec::new();
-        let mut x = 0;
-        if ring {
-            for (n, &(name, level, charging, low)) in sides.iter().enumerate() {
-                let dpx = px(28.0);
-                let fill = ring_step(&mut self.rings, &format!("{}/{name}", d.key), level as f32 / 100.0, Instant::now());
-                let (base, arc) = ring_masks_with(&half_mask(&full, n == 1), dpx, (2.5 * s).max(2.0), ring_fill_fraction(fill, 0.0), 0.0, 1.0);
-                let arc_color = if charging { ui::charging_color(light) } else { level_tint(n, low, own) };
-                out.push((base, x, -dpx / 2, if low { red } else { own }, 255));
-                out.push((arc, x, -dpx / 2, arc_color, 255));
-                x += dpx + px(3.0);
-            }
-            return out;
-        }
-        if style == BudsStyle::Lines {
-            let icon_color = if low.0 || low.1 { red } else { own };
-            out.push((full.clone(), 0, -full.h / 2, icon_color, 255));
-            x = full.w + px(5.0);
-            let letters = sides.map(|l| mask(&tr(l.0), text, light));
-            let levels = sides.map(|l| self.level_mask(&format!("{}/{}n", d.key, l.0), &l.1.to_string(), l.1, text, light));
-            let (letter_w, level_w) = (letters[0].w.max(letters[1].w), levels[0].w.max(levels[1].w));
-            let row = letters.iter().chain(&levels).map(|m| m.h).max().unwrap_or(0);
-            let (bar_x, bar_w, bar_h) = (x + letter_w + px(5.0), px(24.0), px(3.0).max(2));
-            for (n, ((letter, level_text), &(_, level, _, low))) in letters.into_iter().zip(levels).zip(&sides).enumerate() {
-                let middle = if n == 0 { -(row / 2 + px(1.0)) } else { row - row / 2 + px(1.0) };
-                let level_x = bar_x + bar_w + px(5.0) + level_w - level_text.w;
-                out.push((letter.clone(), x, middle - letter.h / 2, fg, 170));
-                out.push((bar_mask(bar_w, bar_h), bar_x, middle - bar_h / 2, fg, 70));
-                out.push((bar_mask((bar_w * level / 100).max(bar_h), bar_h), bar_x, middle - bar_h / 2, bar_color(n, level, low), 255));
-                out.push((level_text.clone(), level_x, middle - level_text.h / 2, level_tint(n, low, fg), 255));
-            }
-            return out;
-        }
-        for (n, &(name, level, _, low)) in sides.iter().enumerate() {
-            let icon = half_mask(&full, n == 1);
-            let icon_w = icon.w;
-            out.push((icon, x, -full.h / 2, if low { red } else { own }, 255));
-            x += icon_w + px(3.0);
-            let m = self.level_mask(&format!("{}/{name}", d.key), &format!("{level}%"), level, text, light);
-            let (w, h) = (m.w, m.h);
-            if style == BudsStyle::Bars {
-                let (bar_h, gap) = (px(3.0).max(2), px(3.0));
-                let top = -(h + gap + bar_h) / 2;
-                out.push((m, x, top, level_tint(n, low, fg), 255));
-                out.push((bar_mask(w, bar_h), x, top + h + gap, fg, 70));
-                out.push((bar_mask((w * level / 100).max(bar_h), bar_h), x, top + h + gap, bar_color(n, level, low), 255));
-            } else {
-                out.push((m, x, -h / 2, level_tint(n, low, fg), 255));
-            }
-            x += w + px(8.0);
-        }
-        out
-    }
-
-    fn pieces(&mut self, items: &[Item], s: f32, vertical: bool) -> Vec<Piece> {
-        let px = |v: f32| (v * s).round() as i32;
-        let light = self.light;
-        // Same colours, fonts and spacing as the original C++ widget.
-        let fg = if light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
-        let red = ui::low_color(light);
-        let (icons, bolt, text, badge_icon_font) = self.strip_fonts(s);
-        // The drops are drawn for a short while after the menu toggle even when they are being
-        // turned off, so they fade out instead of vanishing in one frame. A fade never scales or
-        // blurs the tiny mark (which made it disappear in earlier builds).
-        let badge_step = self.badge_at.map(|(at, showing)| badge_progress(at.elapsed().as_secs_f32() * 1000.0, showing));
-        let badge_fade = if self.connection_icons {
-            badge_step.unwrap_or(1.0)
-        } else {
-            badge_step.unwrap_or(0.0)
-        };
-        // Ring style: the icon a size between the strip's icons and the bolt, to fit inside the ring.
-        let ring_font = if self.ring { self.ring_font(s) } else { bolt };
+        let (icons, text) = self.strip_fonts(s);
         let mut pieces: Vec<Piece> = Vec::new();
         for (i, it) in items.iter().enumerate() {
-            let Some(d) = &it.dev else {
-                if it.key == REFRESH_KEY {
-                    // Refresh started from the menu: a small refresh glyph until it finishes.
-                    pieces.push(Piece::new(Some(i), mask("\u{E72C}", bolt, light), fg, 170, 0));
-                } else {
-                    // Battery-unknown glyph, so there is always something to right-click.
-                    pieces.push(Piece::new(Some(i), mask("\u{E996}", icons, light), fg, 110, 0));
-                }
-                continue;
-            };
-            // "One percentage": earbuds are drawn as one device at the lower level (#881).
-            let kept = self.dev_look(&d.key);
-            let lowest = lowest_bud(d).filter(|_| kept.buds == settings::BudsStyle::Lowest);
-            let d = lowest.as_ref().unwrap_or(d);
-            let alpha = if d.asleep { 120 } else { 255 };
-            // Red at or below this device's own warning level (right-click menu, default 15%);
-            // earbuds by each bud's own level. The icon too when the device's menu asks for it.
-            // The system sensors have no battery: their percent is the load, never "low".
-            let threshold = kept.threshold;
-            let low = !d.is_system() && settings::is_low(d, threshold);
-            let buds_low = settings::buds_low(d, threshold);
-            let red_icon = kept.red_icon;
-            let tint = |on: bool| if on { red } else { fg };
-            // "Colour by level": a level (and a ring's arc) in its band's colour; the icon keeps its own.
-            let bands = self.level_colors && !d.is_system();
-            let band_tint = |band: Option<settings::LevelBand>, low: bool| match band.filter(|_| bands) {
-                Some(b) => ui::band_color(b, light),
-                None => tint(low),
-            };
-            // The icon in its own colour (menu: Icon colour), red over it when asked for.
-            let own = settings::icon_rgb(kept.color, d.vid).map(|(r, g, b)| rgb(r, g, b)).unwrap_or(fg);
-            let icon_tint = |on: bool| if red_icon && on { red } else { own };
-            // Lightning bolt on power: green while charging, blue once it reached 100%.
-            let bolt_color = ui::bolt_color(d, light);
-            let mark = bolt_color.is_some();
-            let glow = kept.glow;
-            // Earbuds in a layout of their own (device menu). A vertical taskbar is too narrow.
-            let style = if vertical || d.kind != DeviceKind::Earbuds { Default::default() } else { kept.buds };
-            if style != settings::BudsStyle::Together && d.percent >= 0 && d.buds.is_some_and(|b| b.left >= 0 && b.right >= 0) {
-                let (l, r) = settings::bud_bands(d, threshold).filter(|_| bands).unwrap_or_default();
-                let band = [l, r].map(|b| b.map(|b| ui::band_color(b, light)));
-                let layers = self.buds_layers(d, style, buds_low.unwrap_or((low, low)), band, own, s);
-                let gap = if self.ring { px(4.0) } else if mark || badge_fade > 0.0 { px(2.0) } else { 0 };
-                pieces.push(Piece::block(Some(i), &layers, alpha, gap));
-                if badge_fade > 0.0 {
-                    let a = (alpha as f32 * badge_fade).round() as u32;
-                    if let Some(b) = badge_piece(Some(i), &d.via, &d.name, d.hw.map(|h| h.0), badge_icon_font, light, a, px(2.0)) {
-                        pieces.push(b);
-                    }
-                }
-                // In ring style a charging bud's ring is already green.
-                if let Some(c) = bolt_color.filter(|_| !self.ring) {
-                    pieces.push(Piece::new(Some(i), mask("\u{E945}", bolt, light), c, alpha, 0));
-                }
-                continue;
-            }
-            if self.ring && d.percent < 0 {
-                // Ring style without a level: the faint ring alone would read as 0%, so the "?"
-                // (or the coarse level) stands next to it. No filled arc, bolt or power colour.
-                let dpx = px(28.0);
-                let thick = (2.5 * s).max(2.0);
-                let ring_gap_after = px(4.0);
-                let icon = device_icon(d, ring_font, light);
-                let p = custom_ring_piece(Some(i), kept.icon.as_deref(), dpx, thick, 0.0, 0.0, 1.0, 0.0, own, own, alpha, ring_gap_after)
-                    .unwrap_or_else(|| {
-                        let (base, _) = ring_masks_with(&icon, dpx, thick, 0.0, 0.0, 1.0);
-                        let mut p = Piece::new(Some(i), base, own, alpha, ring_gap_after);
-                        p.glow = glow;
-                        p
-                    });
-                pieces.push(p);
-                let gap = if badge_fade > 0.0 { px(2.0) } else { 0 };
-                pieces.push(Piece::new(Some(i), mask(&d.level(), text, light), fg, alpha, gap));
-                if badge_fade > 0.0 {
-                    let a = (alpha as f32 * badge_fade).round() as u32;
-                    if let Some(b) = badge_piece(Some(i), &d.via, &d.name, d.hw.map(|h| h.0), badge_icon_font, light, a, 0) {
-                        pieces.push(b);
-                    }
-                }
-                continue;
-            }
-            if self.ring && d.percent >= 0 {
-                // Ring style: the icon inside a ring filled clockwise to the level. On power the
-                // top segment moves aside (with round ends), the unfilled remainder fades away and
-                // a bolt takes the gap; unplugging plays the same animation backwards.
-                let on_power = d.is_charging() || d.is_full();
-                let now = Instant::now();
-                let (open, fill, animating) = self.ring_charge_state(&d.key, on_power, d.percent, now);
-                let base_color = match settings::level_band(d, threshold).filter(|_| bands) {
-                    Some(b) => ui::band_color(b, light),
-                    None if low => red,
-                    None => own,
-                };
-                // Green while charging, blue at 100%, and a blue -> normal fade on unplug.
-                let ring_color = self.ring_color(&d.key, d, light, base_color, now, animating);
-                if !animating {
-                    self.ring_charge.remove(&d.key);
-                }
-                let dpx = px(28.0);
-                let thick = (2.5 * s).max(2.0);
-                let gap = RING_GAP * open;
-                // Space belongs to the ring piece: the layout adds `gap_after` *after* a piece,
-                // so putting it on the last (badge) piece would never move anything.
-                let ring_gap_after = px(4.0);
-                // The gap takes part of the circle away, so the level has to be spread over what
-                // is left. Otherwise 87% covers 96% of the visible ring and looks full.
-                let fill = ring_step(&mut self.rings, &d.key, fill, now);
-                let draw_frac = ring_fill_fraction(fill, gap);
-                let icon = device_icon(d, ring_font, light);
-                let p = custom_ring_piece(Some(i), kept.icon.as_deref(), dpx, thick, draw_frac, gap, 1.0, open, icon_tint(low), ring_color, alpha, ring_gap_after)
-                    .unwrap_or_else(|| {
-                        let (base, mut arc) = ring_masks_with(&icon, dpx, thick, draw_frac, gap, 1.0);
-                        if open > 0.0 {
-                            let bolt = ring_bolt_mask(&icon, dpx, thick, gap, open);
-                            for (v, a) in arc.a.iter_mut().zip(&bolt.a) {
-                                *v = (*v).max(*a);
-                            }
-                        }
-                        let mut p = Piece::new(Some(i), base, icon_tint(low), alpha, ring_gap_after);
-                        p.second = Some((arc, ring_color));
-                        p.glow = glow;
-                        p
-                    });
-                pieces.push(p);
-                if badge_fade > 0.0 {
-                    let a = (alpha as f32 * badge_fade).round() as u32;
-                    if let Some(b) = badge_piece(Some(i), &d.via, &d.name, d.hw.map(|h| h.0), badge_icon_font, light, a, 0) {
-                        pieces.push(b);
-                    }
-                }
-                continue;
-            }
-            let mut icon_piece = match custom_piece(Some(i), kept.icon.as_deref(), px(24.0), icon_tint(low), alpha, px(5.0)) {
-                Some(p) => p,
-                None => {
-                    let icon = device_icon(d, icons, light);
-                    match buds_low {
-                        // Each bud of the drawn earbuds in its own colour (left bud in the left half).
-                        Some((l, r)) if d.kind == DeviceKind::Earbuds => {
-                            let half = icon.w / 2;
-                            Piece::split(Some(i), icon, half, false, (icon_tint(l), icon_tint(r)), alpha, px(5.0))
-                        }
-                        _ => Piece::new(Some(i), icon, icon_tint(low), alpha, px(5.0)),
-                    }
-                }
-            };
-            icon_piece.glow = glow;
-            pieces.push(icon_piece);
-            // The level is followed immediately by the connection label, then the bolt.
-            let gap = if mark || badge_fade > 0.0 { px(2.0) } else { 0 };
-            let both = d.buds.filter(|b| d.percent >= 0 && b.left >= 0 && b.right >= 0);
-            let piece = match both {
-                // Earbuds with both buds out: each bud's own level, each red on its own. On a
-                // vertical taskbar the two don't fit side by side: left over right.
-                Some(b) => {
-                    let (l, r) = buds_low.unwrap_or((low, low));
-                    let (lb, rb) = settings::bud_bands(d, threshold).unwrap_or((None, None));
-                    let colors = (band_tint(lb, l), band_tint(rb, r));
-                    let ml = self.level_mask(&format!("{}/L", d.key), &format!("{}%", b.left), b.left, text, light);
-                    let mr = self.level_mask(&format!("{}/R", d.key), &format!("{}%", b.right), b.right, text, light);
-                    if vertical {
-                        let at = ml.h;
-                        Piece::split(Some(i), stack_masks(&ml, &mr, px(1.0)), at, true, colors, alpha, gap)
-                    } else {
-                        let m = self.level_mask(&d.key, &format!("{}% {}%", b.left, b.right), b.left + b.right, text, light);
-                        let at = ml.w + (m.w - ml.w - mr.w).max(0) / 2;
-                        Piece::split(Some(i), m, at, false, colors, alpha, gap)
-                    }
-                }
-                None => {
-                    let t = if !d.level_text.is_empty() && d.percent < 0 {
-                        d.level_text.clone()
-                    } else if d.percent >= 0 {
-                        format!("{}%", d.percent)
-                    } else {
-                        "?".into()
-                    };
-                    let color = band_tint(settings::level_band(d, threshold), low);
-                    Piece::new(Some(i), self.level_mask(&d.key, &t, d.percent, text, light), color, alpha, gap)
-                }
-            };
-            pieces.push(piece);
-            // The system sensors show their temperature beside the load, red when hot.
-            if d.is_system() && d.temp >= 0 {
-                let hot = d.temp >= prayerbar::sysmon::HOT_C;
-                let m = self.level_mask(&format!("{}/T", d.key), &format!("{}°", d.temp), d.temp, text, light);
-                pieces.push(Piece::new(Some(i), m, tint(hot), alpha, 0));
-            }
-            if badge_fade > 0.0 {
-                let a = (alpha as f32 * badge_fade).round() as u32;
-                if let Some(b) = badge_piece(Some(i), &d.via, &d.name, d.hw.map(|h| h.0), badge_icon_font, light, a, px(2.0)) {
-                    pieces.push(b);
-                }
-            }
-            if let Some(c) = bolt_color {
-                pieces.push(Piece::new(Some(i), mask("\u{E945}", bolt, light), c, alpha, if badge_fade > 0.0 { px(2.0) } else { 0 }));
-            }
+            let Some(d) = &it.dev else { continue };
+            pieces.push(Piece::new(Some(i), device_icon(d, icons, light), fg, 255, px(5.0)));
+            pieces.push(Piece::new(Some(i), self.level_mask(&d.key, &d.level(), d.percent, text, light), fg, 255, 0));
         }
         pieces
     }
 
-    /// Renders one widget for `t` into `v` (pixels, size, hit ranges, animations). `strip` is its
-    /// window (the device held by the mouse is drawn there only).
+    /// Renders one widget for `t` into `v` (pixels, size, hit ranges). `strip` is its window.
     fn render(&mut self, v: &mut View, items: &[Item], t: Target, strip: HWND) {
-        let drag_here = self.drag.is_some() && strip == self.drag_on;
-        let key = strip.0 as isize;
-        let own_ring = self.ring;
-        let known = self.level_frame && self.full_w.contains_key(&key) && self.levels_changing();
-        if !own_ring && !t.vertical && self.squeezed.borrow().contains_key(&key) {
-            // How wide it would be as chosen (it goes back to that as soon as that fits).
-            if !known {
-                let pieces = self.pieces(items, t.s, false);
-                let mut full = View::default();
-                self.render_row(&mut full, &pieces, items, t.extent, t.s, t.shift_y, false, self.row_padding(strip));
-                self.full_w.insert(key, full.size.cx);
-            }
-            self.ring = true;
-        }
-        let pieces = self.pieces(items, t.s, t.vertical);
+        let pieces = self.pieces(items, t.s);
         if t.vertical {
             let w = t.extent.clamp((32.0 * t.s).round() as i32, (160.0 * t.s).round() as i32);
-            self.render_column(v, &pieces, items, w, t.s, drag_here);
+            self.render_column(v, &pieces, items, w, t.s);
         } else {
-            self.render_row(v, &pieces, items, t.extent, t.s, t.shift_y, drag_here, self.row_padding(strip));
+            self.render_row(v, &pieces, items, t.extent, t.s, t.shift_y, self.row_padding(strip));
         }
-        self.ring = own_ring;
         v.scale = t.s;
         v.vertical = t.vertical;
         v.lit = if strip == self.hovered { lit_pixels(&v.px, v.size, t.s, self.light) } else { Vec::new() };
@@ -2847,42 +1284,16 @@ impl App {
             || prayerbar::tray_probe::room(bar, br, x0.x, x0.x + w, self.main, WM_TRAY_PROBED, age, shown).is_none_or(|r| r) && x0.x + w <= right
     }
 
-    /// Whether the widget in `strip` has room (see `fits_at`). One without room in the user's
-    /// style is first drawn as rings; only when those don't fit either is there no room.
+    /// Whether the widget in `strip` has room on `bar` (see `fits_at`).
     #[allow(clippy::too_many_arguments)]
-    fn room_or_squeeze(&self, strip: HWND, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, s: f32, lay: &Layout) -> bool {
-        let key = strip.0 as isize;
-        let squeezed = self.squeezed.borrow().contains_key(&key);
+    fn has_room(&self, strip: HWND, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, lay: &Layout) -> bool {
         let shown = unsafe { IsWindowVisible(strip).as_bool() };
-        let fits = self.fits_at(bar, br, left, top, w, right, lay, shown);
-        let (now, room) = squeeze_step(!self.look_for_bar(bar).ring, squeezed, fits, || {
-            // Should "fits as rings" and "fits as chosen" ever disagree, it changes at most once in
-            // REGROW_AFTER instead of redrawing itself in a loop.
-            if self.squeezed.borrow().get(&key).is_some_and(|since| since.elapsed() < REGROW_AFTER) {
-                return false;
-            }
-            let Some(&full) = self.full_w.get(&key) else { return false };
-            // `shown` false: only a real answer lets it grow again.
-            self.spot_left(strip, bar, br, right, full, s, lay).is_some_and(|l| self.fits_at(bar, br, l, top, full, right, lay, false))
-        });
-        if now != squeezed {
-            dbg_log(&format!("widget {key:X}: drawn as rings for lack of room: {now}"));
-            if now {
-                self.squeezed.borrow_mut().insert(key, Instant::now());
-            } else {
-                self.squeezed.borrow_mut().remove(&key);
-            }
-            self.resqueezed.borrow_mut().push(strip);
-            unsafe {
-                let _ = PostMessageW(Some(self.main), WM_RESQUEEZE, WPARAM(0), LPARAM(0));
-            }
-        }
-        room
+        self.fits_at(bar, br, left, top, w, right, lay, shown)
     }
 
-    /// Horizontal taskbar: the devices side by side, `bar_h` high.
+    /// Horizontal taskbar: the entries side by side, `bar_h` high.
     #[allow(clippy::too_many_arguments)]
-    fn render_row(&mut self, v: &mut View, pieces: &[Piece], items: &[Item], bar_h: i32, s: f32, shift_y: f32, drag_here: bool, padding: f32) {
+    fn render_row(&mut self, v: &mut View, pieces: &[Piece], items: &[Item], bar_h: i32, s: f32, shift_y: f32, padding: f32) {
         let px = |x: f32| (x * s).round() as i32;
         let light = self.light;
         let h = bar_h.clamp(px(24.0), px(64.0));
@@ -2891,14 +1302,14 @@ impl App {
         let pad = px(padding) as f32 * fmax;
         let dev_gap = px(14.0) as f32;
         // Lay out: each item at its full width, taking only its share of it (the ones after it
-        // follow at once), so a device appearing makes room before it pops in.
+        // follow at once), so an entry appearing makes room before it pops in.
         let n = items.len();
-        let compact = self.compact && pieces.iter().all(|p| p.whole || p.m.h * 2 + px(1.0) <= h);
+        let compact = self.compact && pieces.iter().all(|p| p.m.h * 2 + px(1.0) <= h);
         let mut xs = vec![0i32; pieces.len()];
         let mut ys = vec![None; pieces.len()];
         let mut ranges: Vec<(i32, i32)> = vec![(0, 0); n];
-        // Compact: icons and levels differ in height; every device gets the same two lines.
-        let (icon_h, row_h) = compact_lines(&pieces.iter().map(|p| (p.dev, if p.whole { 0 } else { p.m.h })).collect::<Vec<_>>());
+        // Compact: icons and texts differ in height; every entry gets the same two lines.
+        let (icon_h, row_h) = compact_lines(&pieces.iter().map(|p| (p.dev, p.m.h)).collect::<Vec<_>>());
         let mut x = pad;
         let mut k = 0;
         for i in 0..n {
@@ -2913,13 +1324,11 @@ impl App {
                 cx += pieces[k].m.w + if pieces.get(k + 1).is_some_and(|q| q.dev == Some(i)) { pieces[k].gap_after } else { 0 };
                 k += 1;
             }
-            if compact && k > first + 1 && !pieces[first].whole {
+            if compact && k > first + 1 {
                 let icon = &pieces[first];
                 let row_start = icon.m.w + icon.gap_after;
                 let row_w = cx - row_start;
-                // Compact layout puts the small pieces under the icon: keep a connection mark
-                // clear of the ring there too.
-                let gap = if self.ring { px(10.0) } else { px(1.0) };
+                let gap = px(1.0);
                 let y = (h - icon_h - gap - row_h) / 2;
                 cx = icon.m.w.max(row_w);
                 xs[first] = start + (cx - icon.m.w) / 2;
@@ -2932,11 +1341,6 @@ impl App {
             ranges[i] = (start, start + cx);
             x += cx as f32 * items[i].f;
         }
-        for xk in xs.iter_mut().skip(k) {
-            x += px(10.0) as f32 * fmax.min(if n > 0 { 1.0 } else { 0.0 });
-            *xk = x.round() as i32;
-            x += pieces[k].m.w as f32;
-        }
         let w = ((x + pad).round() as i32).max(1);
         // Alpha 1 everywhere: fully transparent pixels of a layered window let clicks fall through.
         let mut cv = Canvas { w, h, px: vec![0x0100_0000; (w * h) as usize] };
@@ -2946,7 +1350,7 @@ impl App {
             let plate = if light { rgb(243, 243, 243) } else { rgb(32, 32, 32) };
             cv.round_rect(px(4.0), px(6.0), plate, 235);
         }
-        // Each visible device owns its pieces plus half of the gap around them.
+        // Each visible entry owns its pieces plus half of the gap around them.
         v.hits.clear();
         for (i, it) in items.iter().enumerate() {
             if let Some(vi) = it.vis {
@@ -2954,188 +1358,26 @@ impl App {
                 v.hits.push((from, ranges[i].1 + (dev_gap / 2.0) as i32, vi));
             }
         }
-        let keys: Vec<String> = items.iter().map(|it| it.key.clone()).collect();
-        let moves = self.motion(v, &keys, &ranges, w, s, drag_here);
-        // The dragged device last, over the others.
-        let held = |p: &Piece| p.dev.is_some_and(|i| moves[i].2 < 255);
-        for pass in [false, true] {
-            for ((p, &x), &y) in pieces.iter().zip(&xs).zip(&ys) {
-                if held(p) != pass {
-                    continue;
+        for ((p, &x), &y) in pieces.iter().zip(&xs).zip(&ys) {
+            let y0 = (y.unwrap_or((h - p.m.h) / 2) + px(shift_y)).clamp(0, (h - p.m.h).max(0));
+            match p.dev.filter(|&i| items[i].p < 1.0) {
+                Some(i) => {
+                    let c = ((ranges[i].0 + ranges[i].1) as f32 / 2.0, h as f32 / 2.0);
+                    draw_popping(&mut cv, &p.m, (x, y0), c, items[i].p, s, p.color, p.alpha);
                 }
-                let (off, blur, alpha) = p.dev.map(|i| moves[i]).unwrap_or((0, 0, 255));
-                let y0 = (y.unwrap_or((h - p.m.h) / 2) + px(shift_y)).clamp(0, (h - p.m.h).max(0));
-                if p.glow && p.dev.is_some_and(|i| items[i].p >= 1.0) {
-                    let r = px(3.0).max(1);
-                    cv.draw(&glow_mask(&p.m, r), x + off - r, y0 - r, p.color, p.alpha * alpha / 255);
-                }
-                if let Some(rgba) = &p.rgba {
-                    cv.draw_rgba(rgba, p.m.w, x + off, y0, p.alpha * alpha / 255);
-                    continue;
-                }
-                for (m, color) in p.layers() {
-                    if let Some(i) = p.dev
-                        && items[i].p < 1.0
-                    {
-                        let c = ((ranges[i].0 + ranges[i].1) as f32 / 2.0 + off as f32, h as f32 / 2.0);
-                        draw_popping(&mut cv, m, (x + off, y0), c, items[i].p, s, color, p.alpha * alpha / 255);
-                    } else if blur > 0 {
-                        let b = blur_mask(m, blur, true);
-                        cv.draw(&b, x + off - blur, y0, color, p.alpha * alpha / 255);
-                    } else {
-                        cv.draw(m, x + off, y0, color, p.alpha * alpha / 255);
-                    }
-                }
+                None => cv.draw(&p.m, x, y0, p.color, p.alpha),
             }
         }
         if let Some(last) = v.hits.last_mut() {
             last.1 = w;
         }
-        self.charge_light(&mut cv, items, &ranges, &moves, false);
         v.size = SIZE { cx: w, cy: h };
         v.px = cv.px;
     }
 
-    /// "Charging animation": the light passing over every charging device that is fully shown.
-    fn charge_light(&self, cv: &mut Canvas, items: &[Item], ranges: &[(i32, i32)], moves: &[(i32, i32, u32)], vertical: bool) {
-        if !self.charge_anim {
-            return;
-        }
-        let t = (self.charge_t0.elapsed().as_secs_f32() * 1000.0 % CHARGE_SWEEP_MS) / CHARGE_SWEEP_MS;
-        for (i, it) in items.iter().enumerate() {
-            if let Some(d) = &it.dev
-                && d.is_charging()
-                && !d.is_full()
-                && it.p >= 1.0
-            {
-                let off = moves.get(i).map_or(0, |m| m.0);
-                charge_sweep(cv, ranges[i].0 + off, ranges[i].1 + off, vertical, ui::charging_color(self.light), t);
-            }
-        }
-    }
-
-    /// TIMER_BADGE runs for one pop of the connection badges, after the menu toggle.
-    fn sync_badge_timer(&self) {
-        unsafe {
-            if self.badge_at.is_some() {
-                SetTimer(Some(self.main), TIMER_BADGE, 15, None);
-            } else {
-                let _ = KillTimer(Some(self.main), TIMER_BADGE);
-            }
-        }
-    }
-
-    /// Starts the ring's animation when the new read `s` changes the device's power state.
-    fn track_ring_power(&mut self, s: &DeviceStatus, now: Instant) {
-        if s.percent < 0 {
-            // No level, no gauge: nothing to animate.
-            self.ring_charge.remove(&s.key);
-            return;
-        }
-        let was = self.devices.get(&s.key).map(|t| Self::ring_power(&t.status)).unwrap_or(RingPower::Off);
-        let now_power = Self::ring_power(s);
-        if was != now_power {
-            let from = self.ring_charge.get(&s.key).map(|a| a.to).unwrap_or(was);
-            self.ring_charge.insert(s.key.clone(), RingAnim { at: now, from, to: now_power });
-        }
-    }
-
-    /// Colour of the ring and the bolt in its gap while on power.
-    fn ring_power_color(d: &DeviceStatus, light: bool) -> COLORREF {
-        ui::bolt_color(d, light).unwrap_or_else(|| ui::charging_color(light))
-    }
-
-    fn ring_power(d: &DeviceStatus) -> RingPower {
-        if d.is_full() {
-            RingPower::Full
-        } else if d.is_charging() {
-            RingPower::Charging
-        } else {
-            RingPower::Off
-        }
-    }
-
-    fn ring_anim_color(state: RingPower, light: bool, base: COLORREF) -> COLORREF {
-        match state {
-            RingPower::Off => base,
-            RingPower::Charging => ui::charging_color(light),
-            RingPower::Full => ui::full_color(light),
-        }
-    }
-
-    /// Ring colour during a transition. From 100% on unplug it goes straight from blue to the
-    /// normal icon colour; charging green is only an endpoint when it actually was the start state.
-    fn ring_color(&self, key: &str, d: &DeviceStatus, light: bool, base: COLORREF, now: Instant, animating: bool) -> COLORREF {
-        let Some(a) = self.ring_charge.get(key).filter(|_| animating) else {
-            return if Self::ring_power(d) == RingPower::Off { base } else { Self::ring_power_color(d, light) };
-        };
-        let p = (now.saturating_duration_since(a.at).as_secs_f32() * 1000.0 / RING_CHARGE_MS).clamp(0.0, 1.0);
-        let eased = p * p * (3.0 - 2.0 * p);
-        mix_color(Self::ring_anim_color(a.from, light, base), Self::ring_anim_color(a.to, light, base), eased)
-    }
-
-    /// `(open, fill, animating)` for a ring: `open` 0..1 moves the top segment aside and fades in
-    /// the bolt. `fill` is always the reported level — the gap does not turn 95% into 100%.
-    fn ring_charge_state(&self, key: &str, on_power: bool, percent: i32, now: Instant) -> (f32, f32, bool) {
-        let actual = (percent.clamp(0, 100) as f32) / 100.0;
-        match self.ring_charge.get(key) {
-            None => (if on_power { 1.0 } else { 0.0 }, actual, false),
-            Some(a) => {
-                let p = (now.saturating_duration_since(a.at).as_secs_f32() * 1000.0 / RING_CHARGE_MS).clamp(0.0, 1.0);
-                let eased = p * p * (3.0 - 2.0 * p);
-                // Only plugging / unplugging moves the arc. Charging -> full is a colour-only fade.
-                let open = match (a.from, a.to) {
-                    (RingPower::Off, RingPower::Off) => 0.0,
-                    (RingPower::Off, _) => eased,
-                    (_, RingPower::Off) => 1.0 - eased,
-                    _ => 1.0,
-                };
-                (open, actual, p < 1.0)
-            }
-        }
-    }
-
-    fn prune_ring_charge(&mut self) {
-        let now = Instant::now();
-        self.ring_charge.retain(|_, a| now.saturating_duration_since(a.at).as_secs_f32() * 1000.0 < RING_CHARGE_MS);
-    }
-
-    fn ring_charge_animating(&self) -> bool {
-        let now = Instant::now();
-        self.ring_charge.values().any(|a| now.saturating_duration_since(a.at).as_secs_f32() * 1000.0 < RING_CHARGE_MS)
-    }
-
-    fn sync_ring_charge_timer(&self) {
-        unsafe {
-            if self.ring_charge_animating() || self.levels_changing() {
-                // A third of the frames when only the sensors move: they do so every two seconds.
-                let ms = if self.only_sensors_moving() { 45 } else { 15 };
-                SetTimer(Some(self.main), TIMER_RING_CHARGE, ms, None);
-            } else {
-                let _ = KillTimer(Some(self.main), TIMER_RING_CHARGE);
-            }
-        }
-    }
-
-    /// The charging animation runs while it is on and some shown device is charging.
-    fn charging_shown(&self) -> bool {
-        let anim = self.charge_anim || self.views.values().any(|v| v.lay.as_ref().is_some_and(|l| l.look.charge_anim));
-        anim && !self.fallback && self.connected().iter().any(|d| !self.pool_hidden.contains(&d.key) && d.is_charging() && !d.is_full())
-    }
-
-    fn sync_charge_timer(&self) {
-        unsafe {
-            if self.charging_shown() {
-                SetTimer(Some(self.main), TIMER_CHARGE, CHARGE_FRAME_MS, None);
-            } else {
-                let _ = KillTimer(Some(self.main), TIMER_CHARGE);
-            }
-        }
-    }
-
-    /// Vertical taskbar: each device as its icon over its level (the bolt beside the level when it
-    /// fits), devices stacked, as wide as the taskbar. Hit ranges are rows (y).
-    fn render_column(&mut self, v: &mut View, pieces: &[Piece], items: &[Item], w: i32, s: f32, drag_here: bool) {
+    /// Vertical taskbar: each entry as its icon over its text, entries stacked, as wide as the
+    /// taskbar. Hit ranges are rows (y).
+    fn render_column(&mut self, v: &mut View, pieces: &[Piece], items: &[Item], w: i32, s: f32) {
         let light = self.light;
         let px = |x: f32| (x * s).round() as i32;
         let sizes: Vec<(Option<usize>, i32, i32)> = pieces.iter().map(|p| (p.dev, p.m.w, p.m.h)).collect();
@@ -3178,38 +1420,18 @@ impl App {
             let plate = if light { rgb(243, 243, 243) } else { rgb(32, 32, 32) };
             cv.round_rect(0, px(6.0), plate, 235);
         }
-        let keys: Vec<String> = items.iter().map(|it| it.key.clone()).collect();
-        let moves = self.motion(v, &keys, &ranges, h, s, drag_here);
-        let held = |p: &Piece| p.dev.is_some_and(|i| moves[i].2 < 255);
-        for pass in [false, true] {
-            for ((p, &(x, _, show)), &y) in pieces.iter().zip(&placed).zip(&ys) {
-                if !show || held(p) != pass {
-                    continue;
+        for ((p, &(x, _, show)), &y) in pieces.iter().zip(&placed).zip(&ys) {
+            if !show {
+                continue;
+            }
+            match p.dev.filter(|&i| items[i].p < 1.0) {
+                Some(i) => {
+                    let c = (w as f32 / 2.0, (ranges[i].0 + ranges[i].1) as f32 / 2.0);
+                    draw_popping(&mut cv, &p.m, (x, y), c, items[i].p, s, p.color, p.alpha);
                 }
-                let (off, blur, alpha) = p.dev.map(|i| moves[i]).unwrap_or((0, 0, 255));
-                if p.glow && p.dev.is_some_and(|i| items[i].p >= 1.0) {
-                    let r = px(3.0).max(1);
-                    cv.draw(&glow_mask(&p.m, r), x - r, y + off - r, p.color, p.alpha * alpha / 255);
-                }
-                if let Some(rgba) = &p.rgba {
-                    cv.draw_rgba(rgba, p.m.w, x, y + off, p.alpha * alpha / 255);
-                    continue;
-                }
-                for (m, color) in p.layers() {
-                    if let Some(i) = p.dev
-                        && items[i].p < 1.0
-                    {
-                        let c = (w as f32 / 2.0, (ranges[i].0 + ranges[i].1) as f32 / 2.0 + off as f32);
-                        draw_popping(&mut cv, m, (x, y + off), c, items[i].p, s, color, p.alpha * alpha / 255);
-                    } else if blur > 0 {
-                        cv.draw(&blur_mask(m, blur, false), x, y + off - blur, color, p.alpha * alpha / 255);
-                    } else {
-                        cv.draw(m, x, y + off, color, p.alpha * alpha / 255);
-                    }
-                }
+                None => cv.draw(&p.m, x, y, p.color, p.alpha),
             }
         }
-        self.charge_light(&mut cv, items, &ranges, &moves, true);
         v.hits = hits;
         v.size = SIZE { cx: w, cy: h };
         v.px = cv.px;
@@ -3231,11 +1453,11 @@ impl App {
 
     /// The main widget's place and order (every widget's with "Mirror other widgets" on).
     fn main_layout(&self) -> Layout {
-        Layout { side: self.side, offset: self.offset, offset_y: self.offset_y, free_x: self.free_x, dock: 0, order: self.saved_order.clone(), look: self.main_look() }
+        Layout { side: self.side, offset: self.offset, offset_y: self.offset_y, free_x: self.free_x, look: self.main_look() }
     }
 
     fn main_look(&self) -> Look {
-        Look::from_switches([self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors], self.hidden.clone())
+        Look::from_switches([self.compact, self.background])
     }
 
     /// Whether the widgets of `bar` keep settings of their own.
@@ -3257,17 +1479,15 @@ impl App {
     }
 
     /// Changes the look of the widget the menu was opened on (every widget's while they mirror
-    /// the main one). `device` is the one whose "Show on the taskbar" changes, if any.
-    fn set_look(&mut self, strip: HWND, device: Option<&str>, f: impl FnOnce(&mut Look)) {
+    /// the main one).
+    fn set_look(&mut self, strip: HWND, f: impl FnOnce(&mut Look)) {
         let bar = self.bar_of(strip);
-        let also: HashSet<String> = self.hidden.iter().cloned().chain(device.map(str::to_string)).collect();
         match self.widget_strip(bar) {
             Some(w) if self.own_bar(bar) => {
                 let mut lay = self.layout_of(w);
                 f(&mut lay.look);
                 save_layout(&widget_key(bar), &lay);
-                settings::set_order(&widget_key(bar), &lay.order);
-                save_look(&widget_key(bar), &lay.look, &also);
+                save_look(&widget_key(bar), &lay.look);
                 if let Some(v) = self.view_mut(w) {
                     v.lay = Some(lay);
                 }
@@ -3279,8 +1499,7 @@ impl App {
                     for (bar, w) in copies {
                         let lay = self.layout_of(w);
                         save_layout(&widget_key(bar), &lay);
-                        settings::set_order(&widget_key(bar), &lay.order);
-                        save_look(&widget_key(bar), &lay.look, &also);
+                        save_look(&widget_key(bar), &lay.look);
                         if let Some(v) = self.view_mut(w) {
                             v.lay = Some(lay);
                         }
@@ -3293,60 +1512,25 @@ impl App {
                         save_dword(name, on as u32);
                     }
                 }
-                if let Some(device) = device {
-                    settings::set_hidden(SETTINGS_KEY, device, look.hidden.contains(device));
-                }
-                [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors] = look.switches();
-                self.hidden = look.hidden;
+                [self.compact, self.background] = look.switches();
             }
         }
         self.card_cache.clear();
-        self.sync_sensor_thread();
         self.last_place = Default::default();
         self.paint();
         self.tick();
     }
 
-    /// A new style pops in on every widget it changed (the menu was opened on `strip`): all of
+    /// A new look pops in on every widget it changed (the menu was opened on `strip`): all of
     /// them while they mirror the main one, else those of its taskbar.
     fn pop_changed(&mut self, strip: HWND) {
         let bar = self.bar_of(strip);
-        let widgets: Vec<(HWND, HWND)> =
-            std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().chain(&self.sensor_strips).copied()).collect();
+        let widgets: Vec<(HWND, HWND)> = std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().copied()).collect();
         for (b, w) in widgets {
             if (self.mirroring || b == bar) && !w.0.is_null() && unsafe { IsWindowVisible(w).as_bool() } {
                 self.start_pop(w, false);
             }
         }
-    }
-
-    /// Draws with the look of one widget, the main one's put back afterwards.
-    fn with_look(&mut self, look: &Look, draw: impl FnOnce(&mut App)) {
-        let main = self.main_look().switches();
-        [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors] = look.switches();
-        draw(self);
-        [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors] = main;
-    }
-
-    /// `strip` is a sensors' widget.
-    fn is_sensor(&self, strip: HWND) -> bool {
-        self.sensor_strips.iter().any(|m| m.1 == strip)
-    }
-
-    /// Registry key of the place of the sensors' widget on `bar`.
-    fn sensor_key(&self, bar: HWND) -> String {
-        if self.own_bar(bar) { format!("{}\\Sensors", widget_key(bar)) } else { format!("{SETTINGS_KEY}\\Sensors") }
-    }
-
-    /// Place and order of the sensors' widget on `bar` (next to the clock until moved).
-    fn sensor_layout(&self, bar: HWND) -> Layout {
-        let key = self.sensor_key(bar);
-        if let Some(lay) = self.sensor_lays.borrow().get(&key) {
-            return lay.clone();
-        }
-        let lay = load_layout_at(&key, &self.main_look()).unwrap_or_default();
-        self.sensor_lays.borrow_mut().insert(key, lay.clone());
-        lay
     }
 
     /// `strip` is a copy with its own place and order ("Mirror other widgets" off).
@@ -3356,9 +1540,6 @@ impl App {
 
     /// Place and order of the widget in `strip`.
     fn layout_of(&self, strip: HWND) -> Layout {
-        if self.is_sensor(strip) {
-            return self.sensor_layout(self.bar_of(strip));
-        }
         if self.own_layout(strip)
             && let Some(lay) = self.view(strip).and_then(|v| v.lay.clone())
         {
@@ -3372,7 +1553,7 @@ impl App {
 
     /// Taskbar of `strip` (the main one for the main strip or an unknown window).
     fn bar_of(&self, strip: HWND) -> HWND {
-        self.mirrors.iter().chain(self.parked.iter()).chain(self.sensor_strips.iter()).find(|m| m.1 == strip).map_or(self.taskbar, |m| m.0)
+        self.mirrors.iter().chain(self.parked.iter()).find(|m| m.1 == strip).map_or(self.taskbar, |m| m.0)
     }
 
     /// Changes the place and order of the widget in `strip` (every widget's while they mirror the
@@ -3381,27 +1562,13 @@ impl App {
         let before = self.layout_of(strip);
         let mut lay = before.clone();
         f(&mut lay);
-        if self.is_sensor(strip) {
-            let key = self.sensor_key(self.bar_of(strip));
-            if save {
-                save_layout(&key, &lay);
-                settings::set_order(&key, &lay.order);
-            }
-            let reorder = lay.order != before.order;
-            self.sensor_lays.borrow_mut().insert(key, lay.clone());
-            if let Some(v) = self.view_mut(strip) {
-                v.reordered |= reorder;
-            }
-        } else if self.own_layout(strip) {
+        if self.own_layout(strip) {
             let bar = self.bar_of(strip);
             if save {
                 save_layout(&widget_key(bar), &lay);
-                settings::set_order(&widget_key(bar), &lay.order);
             }
-            let reorder = lay.order != before.order;
             if let Some(v) = self.view_mut(strip) {
                 v.lay = Some(lay.clone());
-                v.reordered |= reorder;
             }
         } else {
             if save {
@@ -3480,7 +1647,6 @@ impl App {
         self.change_layout(strip, false, |l| {
             l.side = SIDE_FREE;
             l.free_x = x;
-            l.dock = 0;
         });
     }
 
@@ -3490,23 +1656,7 @@ impl App {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         }
-        let mut now = self.layout_of(strip);
-        let bar = self.bar_of(strip);
-        if keep
-            && self.is_sensor(strip)
-            && let Some((from, _, to, _)) = self.device_widget_on(bar)
-        {
-            let mut r = RECT::default();
-            let mut at = POINT::default();
-            unsafe {
-                let _ = GetWindowRect(strip, &mut r);
-                at.x = r.left;
-                at.y = r.top;
-                let _ = ScreenToClient(bar, &mut at);
-            }
-            let s = self.view(strip).map_or(1.0, |v| v.scale);
-            now.dock = dock_at((at.x, at.x + r.right - r.left), (from, to), (DOCK_NEAR * s) as i32);
-        }
+        let now = self.layout_of(strip);
         self.change_layout(strip, true, |l| *l = if keep { now } else { before });
     }
 
@@ -3553,32 +1703,10 @@ impl App {
         })
     }
 
-    /// Where the widget in `strip` goes on `bar` when it is `w` wide: widget_left, and the
-    /// sensors' widget clear of the devices' one (beside it, away from the end it is placed from).
-    #[allow(clippy::too_many_arguments)]
-    fn spot_left(&self, strip: HWND, bar: HWND, br: RECT, right: i32, w: i32, s: f32, lay: &Layout) -> Option<i32> {
-        let left = self.widget_left(bar, br, right, w, s, lay)?;
-        if self.is_sensor(strip)
-            && let Some((from, _, to, _)) = self.device_widget_on(bar)
-        {
-            let mut end = POINT { x: right, y: br.top };
-            unsafe {
-                let _ = ScreenToClient(bar, &mut end);
-            }
-            return Some(clear_of_devices(left, w, (from, to), (4.0 * s) as i32, lay, end.x));
-        }
-        Some(left)
-    }
-
-    /// Some widget has a device sliding to a new place.
-    fn sliding(&self) -> bool {
-        !self.mv.slides.is_empty() || self.views.values().any(|v| !v.slides.is_empty())
-    }
-
-    /// TIMER_SLIDE runs while devices slide, appear or leave on any widget.
+    /// TIMER_SLIDE runs while entries appear or leave.
     fn sync_slide_timer(&self) {
         unsafe {
-            if !self.sliding() && self.presence.is_empty() && !self.appearing() {
+            if self.presence.is_empty() {
                 let _ = KillTimer(Some(self.main), TIMER_SLIDE);
             } else {
                 SetTimer(Some(self.main), TIMER_SLIDE, 15, None);
@@ -3607,7 +1735,7 @@ impl App {
 
     /// push(), with the compositor made to draw the window again: sent a step fainter first, so the
     /// image differs from what it holds.
-    fn refresh(&self, strip: HWND) {
+    fn redraw(&self, strip: HWND) {
         let Some(v) = self.view(strip) else { return };
         let px = if strip == self.hovered && v.lit.len() == v.px.len() { &v.lit } else { &v.px };
         self.push_alpha(strip, px, v.size, None, 254);
@@ -3760,7 +1888,7 @@ impl App {
                     break;
                 }
                 after = Some(h);
-                if h != self.strip && !self.is_sensor(h) && is_our_strip(h) {
+                if h != self.strip && is_our_strip(h) {
                     dbg_log(&format!("removing orphaned strip {h:?}"));
                     let _ = DestroyWindow(h);
                 }
@@ -3834,7 +1962,6 @@ impl App {
             }
             self.sync_mirrors();
             self.sync_crowded();
-            self.sync_app_icon();
             self.keep_reveal_edges();
         } else {
             self.fail_ticks += 1;
@@ -3847,7 +1974,7 @@ impl App {
     /// Every widget leaves an auto-hiding taskbar's screen edge to the taskbar.
     fn keep_reveal_edges(&self) {
         let hides = taskbar_autohides();
-        for &(bar, strip) in std::iter::once(&(self.taskbar, self.strip)).chain(&self.mirrors).chain(&self.parked).chain(&self.sensor_strips) {
+        for &(bar, strip) in std::iter::once(&(self.taskbar, self.strip)).chain(&self.mirrors).chain(&self.parked) {
             if !strip.0.is_null() {
                 keep_reveal_edge(bar, strip, hides);
             }
@@ -3891,9 +2018,8 @@ impl App {
             (*n == ROOM_SAID_TICKS).then_some(*b)
         }).collect();
         if crowded {
-            if !new.is_empty() && self.crowded_said.is_none_or(|t| t.elapsed().as_secs() >= 600) {
-                self.crowded_said = Some(Instant::now());
-                self.notify_info(&tr("Not enough room on the taskbar"), &tr("The battery levels are shown as notification-area icons until there is room again. You can also move the widget: right-click it → Widget position."));
+            if !new.is_empty() {
+                dbg_log("not enough room on any taskbar: notification-area icons");
             }
         } else {
             for b in new {
@@ -3955,7 +2081,6 @@ impl App {
             }
         }
         // Drop copies whose taskbar is gone or no longer wanted.
-        let sensors = self.sensor_strips.clone();
         let all_bars = secondary_taskbars();
         // A taskbar that hides itself moves its children with its animation; a popup over it came up
         // late and lingered (#901, PR #902).
@@ -4034,8 +2159,6 @@ impl App {
                     if h != self.strip
                         && !self.mirrors.iter().any(|m| m.1 == h)
                         && !self.parked.iter().any(|m| m.1 == h)
-                        && !sensors.iter().any(|m| m.1 == h)
-                        && !self.sensor_strips.iter().any(|m| m.1 == h)
                         && !self.popping(h)
                         && is_our_strip(h)
                     {
@@ -4048,7 +2171,6 @@ impl App {
         for i in 0..self.mirrors.len() {
             pending |= self.place_mirror_at(i);
         }
-        self.sync_sensor_strips();
         // The main strip waits for the copies, so all taskbars show the widget at the same moment.
         let was_ready = self.mirrors_ready;
         self.mirrors_ready = !pending;
@@ -4121,9 +2243,6 @@ impl App {
     }
 
     fn drop_mirrors(&mut self) {
-        for (_, strip) in std::mem::take(&mut self.sensor_strips) {
-            self.drop_sensor_strip(strip);
-        }
         self.set_primary_hidden(false);
         self.mirror_in.retain(|(h, _, _)| *h == self.strip);
         let mut all = std::mem::take(&mut self.mirrors);
@@ -4175,7 +2294,7 @@ impl App {
             raise_over(bar, strip);
             if self.redrawn.get(&(strip.0 as isize)).is_none_or(|at| at.elapsed() >= REDRAW_EVERY) {
                 self.redrawn.insert(strip.0 as isize, Instant::now());
-                self.refresh(strip);
+                self.redraw(strip);
             }
         }
         pending
@@ -4248,7 +2367,7 @@ impl App {
             } else if leaving {
                 unsafe {
                     // The main strip, a parked copy and a copy hidden for lack of room wait hidden.
-                    if strip == self.strip || self.parked.iter().chain(self.sensor_strips.iter()).any(|m| m.1 == strip) || self.mirrors.iter().any(|m| m.1 == strip) {
+                    if strip == self.strip || self.parked.iter().any(|m| m.1 == strip) || self.mirrors.iter().any(|m| m.1 == strip) {
                         let _ = ShowWindow(strip, SW_HIDE);
                         self.push(strip); // full content again for its next appearance
                     } else if is_our_strip(strip) && !self.mirrors.iter().any(|m| m.1 == strip) {
@@ -4269,13 +2388,7 @@ impl App {
     /// first notification-area item that UI Automation reports (see tray_probe).
     /// Returns true while the copy is hidden because its place is not known yet.
     fn place_mirror(&self, bar: HWND, strip: HWND) -> bool {
-        let sensor = self.is_sensor(strip);
-        // The sensors' widget says nothing about the devices' room.
-        let forget = |a: &Self| {
-            if !sensor {
-                a.forget_room(bar);
-            }
-        };
+        let forget = |a: &Self| a.forget_room(bar);
         unsafe {
             // A copy is a topmost window of its own: it must not stay over a full-screen game or
             // video on that monitor (the taskbar itself goes behind those).
@@ -4323,10 +2436,6 @@ impl App {
                 let mut p = POINT { x: br.left, y: bottom };
                 let _ = ScreenToClient(bar, &mut p);
                 let mut top = p.y - size.cy - (2.0 * s) as i32;
-                // The sensors' widget goes above the devices' one.
-                if sensor && let Some((_, above, _, _)) = self.device_widget_on(bar) {
-                    top = top.min(above - size.cy - (4.0 * s) as i32);
-                }
                 let gap = self.layout_of(strip).offset;
                 if gap > 0 {
                     top -= (gap as f32 * s) as i32;
@@ -4375,7 +2484,7 @@ impl App {
                 }
             };
             let lay = self.layout_of(strip);
-            let Some(left) = self.spot_left(strip, bar, br, right, size.cx, s, &lay) else {
+            let Some(left) = self.widget_left(bar, br, right, size.cx, s, &lay) else {
                 forget(self);
                 return true;
             };
@@ -4395,11 +2504,9 @@ impl App {
                     let _ = MoveWindow(worker, tl.x, tl.y, left - tl.x, wr.bottom - wr.top, true);
                 }
             }
-            // Not enough room beside this taskbar's task buttons: rings, else hidden (see tick).
-            let room = self.room_or_squeeze(strip, bar, br, left, top, size.cx, right, s, &lay);
-            if !sensor {
-                self.rooms.borrow_mut().insert(bar.0 as isize, room);
-            }
+            // Not enough room beside this taskbar's task buttons: hidden (see tick).
+            let room = self.has_room(strip, bar, br, left, top, size.cx, right, &lay);
+            self.rooms.borrow_mut().insert(bar.0 as isize, room);
             if !room {
                 self.mirror_glides.borrow_mut().retain(|g| g.0 != strip);
                 // Pops out (place_mirror_at starts it), then hides.
@@ -4411,33 +2518,6 @@ impl App {
             self.show_mirror_at(bar, strip, left, top, size);
         }
         false
-    }
-
-    /// Where the devices' widget shows on `bar`: (left, top, right, bottom), client coordinates.
-    fn device_widget_on(&self, bar: HWND) -> Option<(i32, i32, i32, i32)> {
-        let strip = if bar == self.taskbar { self.strip } else { self.mirrors.iter().find(|m| m.0 == bar)?.1 };
-        unsafe {
-            if strip.0.is_null() || !IsWindowVisible(strip).as_bool() {
-                return None;
-            }
-            let mut r = RECT::default();
-            GetWindowRect(strip, &mut r).ok()?;
-            let (mut a, mut b) = (POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom });
-            let _ = ScreenToClient(bar, &mut a);
-            let _ = ScreenToClient(bar, &mut b);
-            // Gliding somewhere: where it will be, so what keeps beside it moves along.
-            let to = if strip == self.strip {
-                self.glide.map(|g| g.1)
-            } else {
-                self.mirror_glides.borrow().iter().find(|g| g.0 == strip).map(|g| {
-                    let mut to = g.2;
-                    let _ = ScreenToClient(bar, &mut to);
-                    to
-                })
-            };
-            let (dx, dy) = to.map_or((0, 0), |to| (to.x - a.x, to.y - a.y));
-            Some((a.x + dx, a.y + dy, b.x + dx, b.y + dy))
-        }
     }
 
     /// Moves a copy to `left`, `top` (client coordinates of its taskbar) unless it is already there.
@@ -4500,24 +2580,12 @@ impl App {
         NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.main, uID: uid, ..Default::default() }
     }
 
-    /// One icon per device with its level drawn in it; the tooltip is the same as on the strip.
+    /// One icon per entry with its text drawn in it; the tooltip says the same.
     fn sync_tray(&mut self) {
         let light = self.light;
         let normal = if light { rgb(20, 20, 20) } else { rgb(255, 255, 255) };
         let size = unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, windows::Win32::UI::HiDpi::GetDpiForSystem()) };
-        let devices = self.visible();
-        let mut wanted: Vec<TrayIcon> = devices
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let th = settings::threshold(SETTINGS_KEY, &d.key);
-                let text = if d.percent >= 0 { d.percent.to_string() } else { "?".into() };
-                (d.key.clone(), text, ui::level_color(d, light, normal, th), d.percent, self.tip_text(i))
-            })
-            .collect();
-        if wanted.is_empty() {
-            wanted.push(("\u{0}none".into(), "-".into(), normal, -1, tr("PrayerBar: no devices found")));
-        }
+        let wanted: Vec<TrayIcon> = self.devices.iter().map(|d| (d.key.clone(), d.level(), normal, d.percent, tip_of(d))).collect();
         let keep: HashSet<String> = wanted.iter().map(|w| w.0.clone()).collect();
         let stale: Vec<String> = self.tray.keys().filter(|k| !keep.contains(*k)).cloned().collect();
         for k in stale {
@@ -4527,8 +2595,8 @@ impl App {
             let Some(icon) = ui::number_icon(&text, color, level, size, light) else {
                 continue;
             };
-            // The id comes from the device key, so a device keeps its icon id across restarts and
-            // Windows remembers per device whether it is shown on the taskbar or hidden.
+            // The id comes from the entry's key, so an entry keeps its icon id across restarts and
+            // Windows remembers whether it is shown on the taskbar or hidden.
             let uid = match self.tray.get(&key) {
                 Some((u, _)) => *u,
                 None => tray_uid(&key, self.tray.values().map(|v| v.0).collect()),
@@ -4557,37 +2625,6 @@ impl App {
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data(uid));
                 let _ = DestroyIcon(icon);
-            }
-        }
-    }
-
-    /// The app's own notification-area icon: shown while the strip has nothing to show because the
-    /// empty-strip icon is turned off, so the menu stays a right-click away.
-    fn sync_app_icon(&mut self) {
-        let want = self.hide_empty && self.loaded && !self.fallback && self.visible().is_empty();
-        unsafe {
-            match (want, self.app_icon) {
-                (true, None) => {
-                    let size = windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, windows::Win32::UI::HiDpi::GetDpiForSystem());
-                    let hinst = GetModuleHandleW(None).unwrap_or_default();
-                    let Ok(h) = LoadImageW(Some(hinst.into()), windows::core::PCWSTR(1 as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR) else { return };
-                    let icon = HICON(h.0);
-                    let mut d = self.tray_data(APP_UID);
-                    d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
-                    d.uCallbackMessage = WM_TRAY;
-                    d.hIcon = icon;
-                    ui::fill_wide(&mut d.szTip, &tr("PrayerBar: no devices found"));
-                    if !Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() {
-                        let _ = Shell_NotifyIconW(NIM_ADD, &d);
-                    }
-                    self.app_icon = Some(icon);
-                }
-                (false, Some(icon)) => {
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data(APP_UID));
-                    let _ = DestroyIcon(icon);
-                    self.app_icon = None;
-                }
-                _ => {}
             }
         }
     }
@@ -4669,8 +2706,8 @@ impl App {
                     let _ = MoveWindow(rebar, tl.x, tl.y, left - tl.x, rr.bottom - rr.top, true);
                 }
             }
-            // Not enough room beside the task buttons: rings, else hidden here (see tick).
-            let room = dock.is_some() || self.room_or_squeeze(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, tr.left, self.scale(), &lay);
+            // Not enough room beside the task buttons: hidden here (see tick).
+            let room = dock.is_some() || self.has_room(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, tr.left, &lay);
             self.rooms.borrow_mut().insert(self.taskbar.0 as isize, room);
             if room {
                 self.no_room_since = None;
@@ -4830,7 +2867,7 @@ impl App {
         let glides = std::mem::take(&mut *self.mirror_glides.borrow_mut());
         let mut going = Vec::new();
         for (strip, from, to, t0) in glides {
-            if !self.mirrors.iter().chain(&self.sensor_strips).any(|m| m.1 == strip) || unsafe { !IsWindowVisible(strip).as_bool() } {
+            if !self.mirrors.iter().any(|m| m.1 == strip) || unsafe { !IsWindowVisible(strip).as_bool() } {
                 continue;
             }
             let e = glide_ease(t0);
@@ -4859,63 +2896,6 @@ impl App {
 
     // ---- hover card ----------------------------------------------------------------------------
 
-    /// Records the levels of this read in the 7-day history (one point per change of level or
-    /// charging state, or every 10 minutes), drops what is older than 7 days, and saves it on a
-    /// worker thread at most every 10 minutes (right away while a dashboard shows it).
-    fn record_history(&mut self, fresh: &[DeviceStatus]) {
-        let now = prayerbar::history::now_secs();
-        let gap = prayerbar::history::gap_limit(refresh_minutes());
-        for s in fresh {
-            if s.connected && !s.asleep && s.percent >= 0 && !s.key.starts_with("demo:") && !settings::battery_only(SETTINGS_KEY, &s.key) {
-                self.history.record(&s.key, now, s.percent, s.charging, s.is_full(), gap);
-                if let Some(b) = s.buds {
-                    for (side, level, charging) in [("L", b.left, b.left_charging), ("R", b.right, b.right_charging)] {
-                        if level >= 0 {
-                            self.history.record(&format!("{}#{side}", s.key), now, level, charging, false, gap);
-                        }
-                    }
-                }
-            }
-        }
-        self.history.prune(now);
-        self.finish_history_save();
-        let live = dashboard_open();
-        if live {
-            // The dashboard reads the file: give it the latest reading too.
-            self.history.flush();
-        }
-        let due = self.history_saved.is_none_or(|t| t.elapsed().as_secs() >= prayerbar::history::STEP_SECS);
-        if self.history.is_dirty() && (due || live) {
-            let main = self.main.0 as usize;
-            let started = self.history_writer.start(&self.history, history_path(), move || unsafe {
-                let _ = PostMessageW(Some(HWND(main as *mut c_void)), WM_HISTORY_SAVED, WPARAM(0), LPARAM(0));
-            });
-            if started {
-                self.history_saved = Some(Instant::now());
-            }
-        }
-    }
-
-    /// Stores what is kept in memory and writes the history now (exit, sign-out, sleep).
-    fn save_history_now(&mut self) {
-        if let Err(e) = self.history_writer.save_now(&mut self.history, &history_path()) {
-            self.history_saved = None;
-            dbg_log(&format!("cannot save battery history: {e}"));
-        }
-    }
-
-    fn finish_history_save(&mut self) {
-        if let Some(result) = self.history_writer.finish_ready(&mut self.history) {
-            match result {
-                Ok(()) => prayerbar::dashboard::notify_history_changed(),
-                Err(e) => {
-                    self.history_saved = None;
-                    dbg_log(&format!("cannot save battery history: {e}"));
-                }
-            }
-        }
-    }
-
     /// Card colours: background, border. The background is the colour of `bar` as it is on screen
     /// (accent colour, transparency), when that suits the theme (#806).
     fn card_colors(&self, bar: HWND) -> (COLORREF, COLORREF) {
@@ -4926,471 +2906,73 @@ impl App {
         }
     }
 
-    /// What the card of `d` shows: when this changes, the card is drawn again. The minute is part
-    /// of it, so the chart's time axis moves on while the mouse rests on a device.
-    fn card_signature(&self, d: &DeviceStatus, now: u64, age: Option<&str>) -> u64 {
-        let h = self.history.points(&d.key);
-        let last = self.history.latest(&d.key).map(|p| (p.t, p.level, p.flags));
-        let text = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}",
-            card_opts(&d.key),
-            d.key,
-            d.name,
-            d.percent,
-            d.level_text,
-            d.charging,
-            d.full,
-            d.asleep,
-            d.via,
-            self.light,
-            self.scale().to_bits(),
-            last,
-            h.len(),
-            now / 60,
-            self.card_scrub.as_ref().filter(|(k, _)| *k == d.key).map(|(_, t)| t),
-            d.buds,
-            d.dock_percent,
-            // The buds' own charts.
-            ["#L", "#R"].map(|side| self.history.latest(&format!("{}{side}", d.key)).map(|p| (p.t, p.level, p.flags)))
-        );
-        let reading = if d.is_system() { self.sensor_seq } else { 0 };
-        prayerbar::util::fnv1a(&format!("{text}|{reading}|{age:?}")) as u64
+    /// What the card of `d` shows: when this changes, the card is drawn again.
+    fn card_signature(&self, d: &DeviceStatus) -> u64 {
+        let text = format!("{}|{}|{}|{}|{}|{}|{}|{}", d.key, d.name, d.percent, d.level_text, d.detail, self.light, self.grey_card, self.scale().to_bits());
+        prayerbar::util::fnv1a(&text) as u64
     }
 
     /// The card's content for `d`: from the cache when nothing changed, else drawn again.
-    fn card_content(&mut self, d: &DeviceStatus) -> (Rc<CardContent>, Option<u32>) {
-        let now = prayerbar::history::now_secs();
-        let measured = d.measured_at.map(|at| card_measurement_age(at, now));
-        let age = measured.as_ref().map(|(label, _)| label.as_str());
-        let next = measured.as_ref().map(|(_, next)| *next);
-        let sig = self.card_signature(d, now, age);
+    fn card_content(&mut self, d: &DeviceStatus) -> Rc<CardContent> {
+        let sig = self.card_signature(d);
         if let Some(c) = self.card_cache.iter().find(|c| c.key == d.key && c.sig == sig) {
-            return (c.clone(), next);
+            return c.clone();
         }
         let t0 = Instant::now();
-        let (w, h, px) = self.render_card(d, now, age);
+        let (w, h, px) = self.render_card(d);
         prof::add(&prof::RENDERS, 1);
         prof::add(&prof::RENDER_US, t0.elapsed().as_micros() as u64);
         let c = Rc::new(CardContent { sig, key: d.key.clone(), w, h, px, half: std::cell::OnceCell::new() });
         self.card_cache.retain(|o| o.key != d.key);
         self.card_cache.insert(0, c.clone());
         self.card_cache.truncate(2);
-        (c, next)
+        c
     }
 
-    /// A sensor's card: the load now, the memory behind it (RAM) or the temperature (CPU), and
-    /// the loads of the last five minutes.
-    fn render_sensor_card(&mut self, d: &DeviceStatus) -> (i32, i32, Vec<u32>) {
+    /// Draws the content of the card for one entry (icon and name, its text large, the detail
+    /// line) on a transparent canvas; the rounded background is drawn per frame, so it can glide
+    /// and stretch from one entry's card to the next.
+    fn render_card(&mut self, d: &DeviceStatus) -> (i32, i32, Vec<u32>) {
+        self.ensure_fonts();
         let s = self.scale();
         let px = |v: f32| (v * s).round() as i32;
         let light = self.light;
         let fg = if light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
         let dim = if light { rgb(96, 96, 96) } else { rgb(170, 170, 170) };
-        let grid = if light { rgb(200, 200, 200) } else { rgb(84, 84, 84) };
-        let line_c = if light { rgb(0, 95, 184) } else { rgb(96, 205, 255) };
         let Some(f) = self.fonts.as_ref() else { return (1, 1, vec![0]) };
         let (icon_f, name_f, big_f, small_f) = (f.card_icon, f.card_name, f.card_big, f.card_small);
         let (w, pad) = (px(300.0), px(16.0));
-        let tall = px(320.0);
+        let tall = px(200.0);
         let mut cv = Canvas { w, h: tall, px: vec![0; (w * tall) as usize] };
         let mut y = pad;
-        let glyph = device_icon(d, icon_f, light);
-        cv.draw(&glyph, pad, y + px(2.0), fg, 255);
+        cv.draw(&device_icon(d, icon_f, light), pad, y + px(2.0), fg, 255);
         cv.draw(&mask(&d.name, name_f, light), pad + px(26.0), y, fg, 255);
         y += px(34.0);
         let big = mask(&d.level(), big_f, light);
         cv.draw(&big, pad, y, fg, 255);
-        if d.temp >= 0 {
-            let t = mask(&format!("{} °C", d.temp), name_f, light);
-            let color = if d.temp >= prayerbar::sysmon::HOT_C { ui::low_color(light) } else { dim };
-            cv.draw(&t, pad + big.w + px(14.0), y + big.h - t.h, color, 255);
+        y += big.h + px(6.0);
+        if !d.detail.is_empty() {
+            let m = mask(&d.detail, small_f, light);
+            cv.draw(&m, pad, y, dim, 255);
+            y += m.h + px(4.0);
         }
-        y += px(40.0);
-        if let Some((used, total)) = self.sensors.iter().find(|x| x.status.key == d.key).and_then(|x| x.memory) {
-            let gb = |bytes: u64| format!("{} GB", prayerbar::i18n::decimal(bytes as f64 / (1u64 << 30) as f64, 1));
-            for text in [
-                trf("Used: {size}", &[("size", &gb(used))]),
-                trf("Available: {size}", &[("size", &gb(total.saturating_sub(used)))]),
-                trf("Total: {size}", &[("size", &gb(total))]),
-            ] {
-                cv.draw(&mask(&text, small_f, light), pad, y, fg, 255);
-                y += px(20.0);
-            }
-            y += px(4.0);
-        }
-        cv.draw(&mask(&tr("Last 5 minutes"), small_f, light), pad, y, dim, 255);
-        y += px(22.0);
-        let (x0, x1, chart_h) = (pad, w - pad, px(60.0));
-        let at_y = |load: u8| y + chart_h - chart_h * load.min(100) as i32 / 100;
-        for load in [0, 50, 100] {
-            cv.line(x0, at_y(load), x1, at_y(load), 1, grid);
-        }
-        let empty = VecDeque::new();
-        let log = self.sensor_log.get(&d.key).unwrap_or(&empty);
-        // Newest at the right end; a full log spans the width.
-        let at_x = |i: usize| x1 - (x1 - x0) * (log.len() - 1 - i) as i32 / (prayerbar::sysmon::LOG_LEN as i32 - 1);
-        let lw = px(2.0).max(1);
-        for (i, pair) in log.iter().zip(log.iter().skip(1)).enumerate() {
-            let (a, b) = (*pair.0, *pair.1);
-            cv.line(at_x(i), at_y(a), at_x(i + 1), at_y(a), lw, line_c);
-            cv.line(at_x(i + 1), at_y(a), at_x(i + 1), at_y(b), lw, line_c);
-        }
-        y += chart_h + px(10.0);
-        if let Some(&max) = log.iter().max() {
-            let avg = log.iter().map(|&v| v as u32).sum::<u32>() / log.len() as u32;
-            let text = trf("Average {level}% · highest {max}%", &[("level", &avg.to_string()), ("max", &max.to_string())]);
-            cv.draw(&mask(&text, small_f, light), pad, y, dim, 255);
-        }
-        let h = (y + px(14.0) + px(16.0)).min(tall);
-        cv.px.truncate((w * h) as usize);
-        (w, h, cv.px)
-    }
-
-    /// Draws the content of the card for one device (name, level, bar, connection, last 24
-    /// hours) on a transparent canvas; the rounded background is drawn per frame, so it can
-    /// glide and stretch from one device's card to the next.
-    fn render_card(&mut self, d: &DeviceStatus, now: u64, age: Option<&str>) -> (i32, i32, Vec<u32>) {
-        self.ensure_fonts();
-        if d.is_system() {
-            return self.render_sensor_card(d);
-        }
-        let s = self.scale();
-        let px = |v: f32| (v * s).round() as i32;
-        let light = self.light;
-        let fg = if light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
-        let dim = if light { rgb(96, 96, 96) } else { rgb(170, 170, 170) };
-        let track = if light { rgb(214, 214, 214) } else { rgb(80, 80, 80) };
-        let grid = if light { rgb(200, 200, 200) } else { rgb(84, 84, 84) };
-        let th = settings::threshold(SETTINGS_KEY, &d.key);
-        let low = d.percent >= 0 && d.percent <= th && !d.charging;
-        let accent = if low {
-            ui::low_color(light)
-        } else if light {
-            rgb(16, 124, 16)
-        } else {
-            rgb(108, 203, 95)
-        };
-        let charge_c = if light { rgb(0, 95, 184) } else { rgb(96, 205, 255) };
-        // The chart: green above the red-warning level, red at or below it (charging stays blue).
-        let (ok_c, low_c) = (if light { rgb(16, 124, 16) } else { rgb(108, 203, 95) }, ui::low_color(light));
-        let level_c = move |level: f64, charging: bool| {
-            if charging {
-                charge_c
-            } else if level <= th as f64 {
-                low_c
-            } else {
-                ok_c
-            }
-        };
-        let Some(f) = self.fonts.as_ref() else { return (1, 1, vec![0]) };
-        let (icon_f, name_f, big_f, small_f) = (f.card_icon, f.card_name, f.card_big, f.card_small);
-
-        // As wide as the name needs, 300 to 400 px; longer names end in "…". Earbuds show their
-        // case's level after the name, when they report it (the buds' levels are the big text).
-        let pad = px(16.0);
-        let buds = d
-            .buds
-            .filter(|_| d.connected && !d.asleep)
-            .and_then(|b| b.case)
-            .map(|(level, chg)| mask(&format!("{}{}", trf("Case {level}", &[("level", &format!("{level}%"))]), if chg { "⚡" } else { "" }), small_f, light));
-        let buds_w = buds.as_ref().map_or(0, |m| m.w + px(10.0));
-        let room = px(400.0) - 2 * pad - px(26.0) - buds_w;
-        let mut name_text = d.name.clone();
-        let mut name = mask(&name_text, name_f, light);
-        let mut chars: Vec<char> = d.name.chars().collect();
-        while name.w > room && chars.len() > 4 {
-            chars.pop();
-            name_text = format!("{}…", chars.iter().collect::<String>().trim_end());
-            name = mask(&name_text, name_f, light);
-        }
-        let w = (name.w + buds_w + 2 * pad + px(26.0)).clamp(px(300.0), px(400.0));
-        let chart_h = px(80.0);
-        // Drawn on a tall canvas, then cut to the content's height plus the bottom margin.
-        let tall = px(420.0);
-        let mut cv = Canvas { w, h: tall, px: vec![0; (w * tall) as usize] };
-
-        // Header: device glyph and name.
-        let mut y = pad;
-        let glyph = device_icon(d, icon_f, light);
-        cv.draw(&glyph, pad, y + px(2.0), fg, 255);
-        cv.draw(&name, pad + px(26.0), y, fg, 255);
-        if let Some(b) = &buds {
-            cv.draw(b, pad + px(26.0) + name.w + px(10.0), y + (name.h - b.h) / 2 + px(1.0), dim, 255);
-        }
-        y += px(34.0);
-
-        // Big level (or the device's own word for it), the time left under it, then the bar.
-        let big_text = if let Some(b) = d.buds.filter(|b| d.percent >= 0 && b.left >= 0 && b.right >= 0) {
-            // Earbuds: each bud, labelled.
-            format!("{}: {}%  {}: {}%", tr("L"), b.left, tr("R"), b.right)
-        } else if d.percent >= 0 {
-            format!("{}%", d.percent)
-        } else if !d.level_text.is_empty() {
-            d.level_text.clone()
-        } else {
-            "?".into()
-        };
-        let big = mask(&big_text, big_f, light);
-        // Too long for the card at the big size (both buds): the name's size, on the same line.
-        let (big, dy) = if big.w > w - 2 * pad {
-            let small = mask(&big_text, name_f, light);
-            let dy = (big.h - small.h) / 2;
-            (small, dy)
-        } else {
-            (big, 0)
-        };
-        cv.draw(&big, pad, y + dy, if low { accent } else { fg }, 255);
-        let age_x = pad + big.w + px(12.0);
-        if let Some(label) = age.and_then(|text| card_age_mask(text, small_f, light, w - pad - age_x)) {
-            cv.draw(&label, age_x, y + dy + (big.h - label.h) / 2, dim, 255);
-        }
-        y += px(40.0);
-        let series = self.history.series(&d.key);
-        let read_now = d.connected && !d.asleep && d.percent >= 0;
-        let st = prayerbar::stats::compute(&series, read_now.then_some((d.percent, d.charging)));
-        // Rate of the forecast: down on battery, up while charging (none when full or not read).
-        let est = if !read_now || d.is_full() {
-            None
-        } else if d.charging {
-            st.charge_estimate()
-        } else {
-            st.discharge_estimate()
-        };
-        let (show_chart, show_time) = card_opts(&d.key);
-        let left_text = if !read_now || d.is_full() || !show_time {
-            String::new()
-        } else {
-            match st.time_left(d.percent, d.charging) {
-                Some((h, _)) if d.charging => trf("full in about {time}", &[("time", &fmt_hours(h))]),
-                Some((h, _)) => trf("about {time} left", &[("time", &fmt_hours(h))]),
-                None => tr("Time left: not enough data yet"),
-            }
-        };
-        if !left_text.is_empty() {
-            let left = mask(&left_text, small_f, light);
-            cv.draw(&left, pad, y, if est.is_some() { fg } else { dim }, 255);
-        }
-        if show_time {
-            y += px(22.0); // same layout for every device, so cards share one height
-        } else {
-            y -= px(4.0); // no time-left line: the bar moves up under the level
-        }
-        cv.fill_rrect(pad, y, w - pad, y + px(6.0), px(3.0), track, 255);
-        if d.percent > 0 {
-            let fill = pad + (w - 2 * pad) * d.percent.min(100) / 100;
-            cv.fill_rrect(pad, y, fill.max(pad + px(6.0)), y + px(6.0), px(3.0), accent, 255);
-        }
-        y += px(18.0);
-
-        // Connection and state.
-        let mut line = tr(&d.via);
-        if d.charging {
-            line.push_str(&format!(" · {}", if d.full { tr("Full") } else { tr("Charging") }));
-        } else if d.asleep {
-            line.push_str(&format!(" · {}", tr("Asleep")));
-        }
-        let via = mask(&line, small_f, light);
-        cv.draw(&via, pad, y, dim, 255);
-        // The spare battery in the headset's dock, when there is one.
-        if let Some(dock) = d.dock_text() {
-            y += px(20.0);
-            cv.draw(&mask(&trf("Dock battery: {dock}", &[("dock", &dock)]), small_f, light), pad, y, dim, 255);
-        }
-        if !show_chart {
-            // No chart: the card ends under the connection line.
-            self.card_chart_y = (i32::MIN / 2, i32::MIN / 2);
-            let h = (y + px(18.0) + pad).min(tall);
-            cv.px.truncate((w * h) as usize);
-            return (w, h, cv.px);
-        }
-        y += px(30.0);
-
-        // The last 12 hours, now in the middle, and the next 12 hours as a forecast at the current
-        // rate. Earbuds get one chart per bud, the left one over the right one. With the mouse on
-        // the chart, the hour under it (level and change) replaces the title.
-        let (from, to) = (now.saturating_sub(12 * 3600), now + 12 * 3600);
-        let title_y = y;
-        y += px(22.0);
-        // (history key, side label, level now, charging now)
-        let lanes: Vec<(String, Option<String>, i32, bool)> = match d.buds.filter(|_| d.connected) {
-            Some(b) => vec![
-                (format!("{}#L", d.key), Some(tr("L")), if read_now { b.left } else { -1 }, b.left_charging),
-                (format!("{}#R", d.key), Some(tr("R")), if read_now { b.right } else { -1 }, b.right_charging),
-            ],
-            None => vec![(d.key.clone(), None, if read_now { d.percent } else { -1 }, d.charging)],
-        };
-        let lane_h = if lanes.len() > 1 { px(56.0) } else { chart_h };
-        let lane_gap = px(12.0);
-        let (x0, x1) = (pad, w - pad);
-        let lw = px(2.0).max(2);
-        let to_x = |t: u64| x0 + ((x1 - x0) as f32 * (t.saturating_sub(from) as f32 / (to - from) as f32).min(1.0)) as i32;
-        let xm = to_x(now);
-        let scrub = self.card_scrub.as_ref().filter(|(k, _)| *k == d.key).map(|(_, t)| *t);
-        let first_top = y;
-        let mut scrub_texts: Vec<(Option<String>, Option<f64>, Option<f64>)> = Vec::new();
-        for (li, (key, label, level, charging)) in lanes.iter().enumerate() {
-            let (top, bottom) = (y, y + lane_h);
-            if li > 0 {
-                // Solid line between the two buds' charts.
-                let mid = top - lane_gap / 2;
-                for x in x0..x1 {
-                    cv.blend(x, mid, grid, 200);
-                }
-            }
-            for gy in [top, (top + bottom) / 2, bottom] {
-                let mut x = x0;
-                while x < x1 {
-                    cv.blend(x, gy, grid, 255);
-                    x += px(4.0).max(2);
-                }
-            }
-            let to_yf = |l: f64| bottom - ((bottom - top) as f64 * l.clamp(0.0, 100.0) / 100.0).round() as i32;
-            let to_y = |l: u8| to_yf(l as f64);
-            let lane_now = *level >= 0;
-            let series = if label.is_none() { series.clone() } else { self.history.series(key) };
-            let lane_est = if label.is_none() {
-                est
-            } else {
-                let st = prayerbar::stats::compute(&series, lane_now.then_some((*level, *charging)));
-                if !lane_now || *level >= 100 {
-                    None
-                } else if *charging {
-                    st.charge_estimate()
-                } else {
-                    st.discharge_estimate()
-                }
-            };
-            let segs = prayerbar::history::segments(&series, from, now);
-            for seg in &segs {
-                for pair in seg.windows(2) {
-                    let (a, b) = (pair[0], pair[1]);
-                    // Steps, not slopes: a level holds until the next reading. The step takes the
-                    // colour of its level, the drop (or rise) the colour of the level it reaches.
-                    cv.line(to_x(a.t), to_y(a.level), to_x(b.t), to_y(a.level), lw, level_c(a.level as f64, a.charging()));
-                    cv.line(to_x(b.t), to_y(a.level), to_x(b.t), to_y(b.level), lw, level_c(b.level as f64, b.charging()));
-                }
-            }
-            // Dotted "now" line in the middle.
-            let mut yy = top;
-            while yy < bottom {
-                cv.blend(xm, yy, grid, 255);
-                yy += px(4.0).max(2);
-            }
-            // Forecast: dashed, from the current level until empty (or full), then level.
-            let level_now = (*level).clamp(0, 100) as f64;
-            if let Some(e) = lane_est {
-                let room = if *charging { 100.0 - level_now } else { level_now };
-                let reach = now + ((room / e.rate) * 3600.0).min((to - now) as f64) as u64;
-                let end_level = prayerbar::stats::project(level_now, e.rate, *charging, reach - now);
-                // On battery the forecast turns red where it reaches the red-warning level.
-                let th_f = th as f64;
-                let cross = (!*charging && level_now > th_f && end_level < th_f)
-                    .then(|| now + ((level_now - th_f) / e.rate * 3600.0) as u64)
-                    .filter(|&t| t > now && t < reach);
-                match cross {
-                    Some(t) => {
-                        cv.dashed(xm, to_yf(level_now), to_x(t), to_yf(th_f), lw, ok_c, px(5.0));
-                        cv.dashed(to_x(t), to_yf(th_f), to_x(reach), to_yf(end_level), lw, low_c, px(5.0));
-                    }
-                    None => cv.dashed(xm, to_yf(level_now), to_x(reach), to_yf(end_level), lw, level_c(level_now, *charging), px(5.0)),
-                }
-                if reach < to {
-                    cv.dashed(to_x(reach), to_yf(end_level), x1, to_yf(end_level), lw, level_c(end_level, *charging), px(5.0));
-                }
-            }
-            if let Some(last) = segs.last().and_then(|s| s.last()) {
-                cv.disc(to_x(last.t), to_y(last.level), px(3.5), level_c(last.level as f64, last.charging()));
-            }
-            if let Some(l) = label {
-                let m = mask(l, small_f, light);
-                cv.draw(&m, x0 + px(3.0), top + px(2.0), if lane_now { fg } else { dim }, 255);
-            }
-            // The hour under the mouse.
-            if let Some(t) = scrub {
-                let open_until = if lane_now { now } else { 0 };
-                let value_at = |t: u64| -> Option<f64> {
-                    if t <= now {
-                        prayerbar::stats::level_at(&series, t, open_until).map(|p| p.level as f64)
-                    } else {
-                        lane_est.map(|e| prayerbar::stats::project(level_now, e.rate, *charging, t - now))
-                    }
-                };
-                let sx = to_x(t);
-                for yy in top..=bottom {
-                    cv.blend(sx, yy, dim, 255);
-                }
-                let v = if t.abs_diff(now) < 90 && lane_now { Some(level_now) } else { value_at(t) };
-                if let Some(v) = v {
-                    cv.disc(sx, to_yf(v), px(3.5), level_c(v, *charging && t >= now));
-                }
-                scrub_texts.push((label.clone(), v, value_at(t.saturating_sub(3600))));
-            }
-            y = bottom + lane_gap;
-        }
-        let bottom = y - lane_gap;
-        self.card_chart_y = (first_top, bottom);
-        let title_text = match scrub {
-            Some(t) => {
-                let clock = if t.abs_diff(now) < 90 {
-                    tr("Now")
-                } else {
-                    let l = prayerbar::dashboard::local(t);
-                    format!("{:02}:{:02}", l.hour, l.minute)
-                };
-                let approx = if t > now { "≈ " } else { "" };
-                let parts: Vec<String> = scrub_texts
-                    .iter()
-                    .map(|(label, v, before)| {
-                        let side = label.as_ref().map(|l| format!("{l} ")).unwrap_or_default();
-                        match v {
-                            // One chart: the level and its change over the hour before.
-                            Some(v) if label.is_none() => {
-                                let change = before.map(|p| format!("   {} / 1 h", fmt_change(v - p))).unwrap_or_default();
-                                format!("{approx}{}%{change}", v.round())
-                            }
-                            Some(v) => format!("{side}{approx}{}%", v.round()),
-                            None if label.is_none() => tr("no reading"),
-                            None => format!("{side}-"),
-                        }
-                    })
-                    .collect();
-                let forecast = if t > now && scrub_texts.iter().any(|p| p.1.is_some()) { format!("   ({})", tr("forecast")) } else { String::new() };
-                format!("{clock}   {}{forecast}", parts.join("   "))
-            }
-            None => tr("Last 12 hours and the next 12 (forecast)"),
-        };
-        let title = mask(&title_text, small_f, light);
-        cv.draw(&title, pad, title_y, if scrub.is_some() { fg } else { dim }, 255);
-        y = bottom + px(10.0);
-        let ago = mask(&tr("12h ago"), small_f, light);
-        cv.draw(&ago, x0, y, dim, 255);
-        let nowm = mask(&tr("Now"), small_f, light);
-        cv.draw(&nowm, xm - nowm.w / 2, y, dim, 255);
-        let ahead = mask(&tr("in 12h"), small_f, light);
-        cv.draw(&ahead, x1 - ahead.w, y, dim, 255);
-        // As much room under the bottom labels as above the header.
-        let h = (y + px(14.0) + px(18.0)).min(tall);
+        let h = (y + pad).min(tall);
         cv.px.truncate((w * h) as usize);
         (w, h, cv.px)
     }
 
     /// Shows the card for device `i` above (or below) its part of `strip`.
     fn show_card(&mut self, i: usize, strip: HWND, from: i32, to: i32) {
-        let Some(d) = self.strip_device(strip, i) else { return };
+        let Some(d) = self.visible_at(i).cloned() else { return };
         if self.card.0.is_null() {
             self.card = create_card(self.main);
         }
         if self.card.0.is_null() {
             return;
         }
-        let (content, next) = self.card_content(&d);
+        let content = self.card_content(&d);
         let (w, h) = (content.w, content.h);
         unsafe {
-            if let Some(seconds) = next {
-                SetTimer(Some(self.main), TIMER_CARD_AGE, seconds * 1000, None);
-            } else {
-                let _ = KillTimer(Some(self.main), TIMER_CARD_AGE);
-            }
             let mut rc = RECT::default();
             let _ = GetWindowRect(strip, &mut rc);
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -5479,66 +3061,15 @@ impl App {
         }
     }
 
-    fn point_in_window(hwnd: HWND, pt: POINT) -> bool {
-        if hwnd.0.is_null() {
-            return false;
-        }
-        unsafe {
-            let mut rc = RECT::default();
-            IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut rc).is_ok() && PtInRect(&rc, pt).as_bool()
-        }
-    }
-
-    /// A low-level hook is only needed while a clicked card is waiting for an outside click. It is
-    /// installed on this thread, which already has the message loop the hook call needs.
-    fn watch_outside_click(&mut self) {
-        if self.click_hook.is_some() {
-            return;
-        }
-        unsafe {
-            if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(click_hook_proc), None, 0) {
-                self.click_hook = Some(hook);
-            }
-        }
-    }
-
-    fn stop_watching_clicks(&mut self) {
-        if let Some(hook) = self.click_hook.take() {
-            unsafe {
-                let _ = UnhookWindowsHookEx(hook);
-            }
-        }
-    }
-
-    /// A click outside the card (in another program, on the desktop, on another taskbar button)
-    /// closes it, like Windows 11's Control Center. Clicks on the card (chart scrubbing, its menu)
-    /// and on our strips (where click_device handles the toggle) are left alone.
-    fn outside_click(&mut self, pt: POINT) {
-        if self.card_pinned.is_none() || self.card_dismiss != settings::CardDismiss::OutsideClick {
-            return;
-        }
-        let mut strips = std::iter::once(self.strip)
-            .chain(self.mirrors.iter().chain(&self.parked).chain(&self.sensor_strips).map(|m| m.1));
-        if Self::point_in_window(self.card, pt) || strips.any(|s| Self::point_in_window(s, pt)) {
-            return;
-        }
-        dbg_log("click outside the card");
-        self.hide_tip();
-    }
-
     /// The mouse left the strip. An open card stays while the mouse moves onto it (the gap
     /// between the two is crossed in a moment); TIMER_AWAY then watches where it is.
     fn leave_strip(&mut self) {
         self.tracking = false;
-        // The mouse is off the strip: drop the highlight. A hover card (and a clicked card in the
-        // "mouse leaves" mode) gets the away timer; the default clicked card waits for a click.
         self.set_hovered(HWND::default());
         if !self.card.0.is_null() && self.card_anim.visible && self.card_anim.showing {
-            if closes_when_away(self.card_pinned.is_some(), self.card_dismiss) {
-                self.card_away = Some(Instant::now());
-                unsafe {
-                    SetTimer(Some(self.main), TIMER_AWAY, 50, None);
-                }
+            self.card_away = Some(Instant::now());
+            unsafe {
+                SetTimer(Some(self.main), TIMER_AWAY, 50, None);
             }
         } else {
             self.hide_tip();
@@ -5548,67 +3079,15 @@ impl App {
     /// TIMER_AWAY: keeps the card while the mouse is on it, and closes it once the mouse has been
     /// on neither the card nor the strip for a moment.
     fn away_step(&mut self) {
-        // A clicked card in the default mode is not bound to the mouse at all.
-        if !closes_when_away(self.card_pinned.is_some(), self.card_dismiss) {
-            return;
-        }
         let mut pt = POINT::default();
         let under = unsafe { GetCursorPos(&mut pt).is_ok().then(|| WindowFromPoint(pt)) };
         if under.is_some_and(|w| w == self.card) && self.card_anim.showing {
             self.card_away = None;
             return;
         }
-        self.set_card_scrub(None);
         let since = *self.card_away.get_or_insert_with(Instant::now);
         if since.elapsed().as_millis() >= CARD_AWAY_MS {
             self.hide_tip();
-        }
-    }
-
-    /// Mouse on the card: the hour under it on the chart (whole hours, or now) is shown.
-    fn card_mouse(&mut self) {
-        let Some(content) = self.card_anim.content.clone() else { return };
-        if !self.card_anim.showing || self.card_anim.prev.is_some() {
-            return;
-        }
-        self.card_away = None;
-        // A sensor's chart has no hours to pick.
-        if content.key.starts_with(prayerbar::sysmon::SYS_PREFIX) {
-            return;
-        }
-        let (mut pt, mut rc) = (POINT::default(), RECT::default());
-        unsafe {
-            if GetCursorPos(&mut pt).is_err() || GetWindowRect(self.card, &mut rc).is_err() {
-                return;
-            }
-        }
-        let (cx, cy) = (pt.x - rc.left, pt.y - rc.top);
-        let pad = (16.0 * self.card_anim.scale).round() as i32;
-        let (x0, x1) = (pad, content.w - pad);
-        let (top, bottom) = self.card_chart_y;
-        let on_chart = card_opts(&content.key).0 && cy >= top - pad && cy <= bottom + pad && cx >= x0 - pad / 2 && cx <= x1 + pad / 2;
-        let pick = on_chart.then(|| {
-            let now = prayerbar::history::now_secs();
-            let f = ((cx - x0) as f64 / (x1 - x0).max(1) as f64).clamp(0.0, 1.0);
-            (content.key.clone(), snap_hour(now.saturating_sub(12 * 3600) as f64 + f * 24.0 * 3600.0, now))
-        });
-        self.set_card_scrub(pick);
-    }
-
-    fn set_card_scrub(&mut self, pick: Option<(String, u64)>) {
-        if self.card_scrub == pick {
-            return;
-        }
-        self.card_scrub = pick;
-        // Draws the card again with (or without) the hour, in place.
-        let Some(key) = self.card_anim.content.as_ref().map(|c| c.key.clone()) else { return };
-        let Some(d) = self.devices.get(&key).map(|t| t.status.clone()) else { return };
-        let (content, _) = self.card_content(&d);
-        if self.card_anim.content.as_ref().is_some_and(|c| c.w == content.w && c.h == content.h) {
-            self.card_anim.content = Some(content);
-            if self.card_anim.at.is_none() {
-                self.card_frame(1.0);
-            }
         }
     }
 
@@ -5624,7 +3103,6 @@ impl App {
         self.card_anim.showing = false;
         self.card_anim.at = Some(Instant::now());
         unsafe {
-            let _ = KillTimer(Some(self.main), TIMER_CARD_AGE);
             SetTimer(Some(self.main), TIMER_CARD, 15, None);
         }
     }
@@ -5741,69 +3219,22 @@ impl App {
 
     // ---- hover tooltip -------------------------------------------------------------------------
 
-    fn create_tooltip(&mut self) {
-        unsafe {
-            let Ok(tip) = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                TOOLTIPS_CLASSW,
-                None,
-                WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
-                0,
-                0,
-                0,
-                0,
-                Some(self.main),
-                None,
-                GetModuleHandleW(None).ok().map(|m| m.into()),
-                None,
-            ) else {
-                return;
-            };
-            let mut ti = tool_info(self.main, &mut [0u16]);
-            SendMessageW(tip, TTM_ADDTOOLW, None, Some(LPARAM(&mut ti as *mut _ as isize)));
-            SendMessageW(tip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(480)));
-            self.tip = tip;
-        }
-    }
-
-    /// The tooltip of notification-area icon `i`.
-    fn tip_text(&self, i: usize) -> String {
-        self.visible().get(i).map_or_else(|| tr("PrayerBar: no devices found"), tip_of)
-    }
-
-    /// Mouse at (x, y) on a strip: the device under it (along x, or along y on a vertical taskbar).
+    /// Mouse at (x, y) on a strip: the card of the entry under it (along x, or along y on a
+    /// vertical taskbar).
     fn hover(&mut self, on: HWND, x: i32, y: i32) {
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let vertical = self.strip_vertical(on);
-        if self.drag.is_some() {
-            self.drag_to(if vertical { y } else { x });
-            return;
-        }
-        let x = if vertical { y } else { x };
+        let x = if self.strip_vertical(on) { y } else { x };
         let hit = self.view(on).and_then(|v| v.hits.iter().find(|h| x >= h.0 && x < h.1).map(|h| (h.2, h.0, h.1)));
-        let under = hit.and_then(|h| self.strip_device(on, h.0));
-        let mode = under.as_ref().map_or(settings::HoverMode::Card, |d| settings::hover_mode(SETTINGS_KEY, &d.key));
-        let mode = hover_card_mode(mode);
-        // "Card on click": passing the mouse over the device must not open the card.
-        let card_click = under.as_ref().is_some_and(|d| settings::card_on_click(SETTINGS_KEY, &d.key));
-        // Mouse on the strip: the card stays, whatever it was opened by. Cancel the away timer
-        // even when away_step() had just cleared `card_away` while the mouse was on the card.
+        // Mouse on the strip: the card stays. Cancel the away timer even when away_step() had just
+        // cleared `card_away` while the mouse was on the card.
         self.card_away = None;
         unsafe {
             let _ = KillTimer(Some(self.main), TIMER_AWAY);
         }
-        // A pinned card owns the hover state: no highlight while it is open.
-        if self.card_pinned.is_some() {
-            self.set_hovered(HWND::default());
-            return;
-        }
-        // The hover highlight (like Windows' own taskbar buttons) in every mode, "Nothing" included.
+        // The hover highlight, like Windows' own taskbar buttons.
         self.set_hovered(on);
-        if self.tip.0.is_null() {
-            return;
-        }
         if on != self.tip_on {
             self.tip_on = on;
             self.tracking = false;
@@ -5814,133 +3245,29 @@ impl App {
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: on, dwHoverTime: 0 };
                 self.tracking = TrackMouseEvent(&mut tme).is_ok();
             }
-            let key = hit.map(|h| h.0).unwrap_or(usize::MAX);
-            if self.tip_for == Some(key) {
-                return;
-            }
-            self.tip_for = Some(key);
-            // The card (name, level, last 24 hours) above the hovered device, or the short
-            // tooltip, or nothing (the device's "On hover" setting); nothing between devices.
-            match (hit, mode) {
-                (Some(_), _) if !hover_shows_popup(mode, card_click) => {
-                    // Clicked cards are opened in click_device(), never by hovering.
-                    self.tooltip_off();
-                    self.hide_card();
-                }
-                (Some((i, from, to)), settings::HoverMode::Card) => {
-                    self.tooltip_off();
-                    self.show_card(i, on, from, to)
-                }
-                (Some((i, from, to)), settings::HoverMode::Tip) => {
-                    self.hide_card();
-                    self.tooltip_on(i, on, from, to);
-                }
-                _ => {
-                    self.tooltip_off();
-                    self.hide_card()
-                }
-            }
+        }
+        let key = hit.map(|h| h.0).unwrap_or(usize::MAX);
+        if self.tip_for == Some(key) {
+            return;
+        }
+        self.tip_for = Some(key);
+        // The card above the hovered entry; nothing between entries.
+        match hit {
+            Some((i, from, to)) => self.show_card(i, on, from, to),
+            None => self.hide_card(),
         }
     }
 
-    /// A click on a device with "Card on click": open its card and keep it there (#439).
-    fn click_device(&mut self, strip: HWND, x: i32, y: i32) {
-        if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || self.moving.is_some() {
-            return;
-        }
-        let pos = if self.strip_vertical(strip) { y } else { x };
-        let hit = self.view(strip).and_then(|v| v.hits.iter().find(|h| pos >= h.0 && pos < h.1).map(|h| (h.2, h.0, h.1)));
-        let Some((i, from, to)) = hit else {
-            if self.card_pinned.is_some() {
-                self.hide_tip();
-            }
-            return;
-        };
-        let Some(key) = self.strip_device(strip, i).map(|d| d.key) else { return };
-        let on = settings::card_on_click(SETTINGS_KEY, &key);
-        dbg_log(&format!("click: {key} card_on_click={on}"));
-        if !on {
-            // Clicking a device that does not use a click card is still an interaction elsewhere.
-            if self.card_pinned.is_some() {
-                self.hide_tip();
-            }
-            return;
-        }
-        // By key: the device's place changes when others appear or leave.
-        if self.card_pinned.as_ref().is_some_and(|(k, s)| *k == key && *s == strip) {
-            self.hide_tip();
-            return;
-        }
-        self.tooltip_off();
-        self.show_card(i, strip, from, to);
-        self.card_pinned = Some((key.clone(), strip));
-        self.card_dismiss = settings::card_dismiss(SETTINGS_KEY, &key);
-        if self.card_dismiss == settings::CardDismiss::OutsideClick {
-            self.watch_outside_click();
-        } else {
-            self.stop_watching_clicks();
-        }
-        // The click card is independent of hover: no highlighted strip under the pinned card.
-        self.set_hovered(HWND::default());
-    }
-
-    /// The short tooltip ("Mouse: 80% (charging)") above (or beside) device `i` of `strip`.
-    fn tooltip_on(&mut self, i: usize, strip: HWND, from: i32, to: i32) {
-        unsafe {
-            ui::set_tooltip_theme(self.tip, !self.light);
-            let text = self.strip_device(strip, i).map_or_else(|| tr("PrayerBar: no devices found"), |d| tip_of(&d));
-            let mut text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut ti = tool_info(self.main, &mut text);
-            SendMessageW(self.tip, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&mut ti as *mut _ as isize)));
-            SendMessageW(self.tip, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(LPARAM(&mut ti as *mut _ as isize)));
-            let size = SendMessageW(self.tip, TTM_GETBUBBLESIZE, None, Some(LPARAM(&mut ti as *mut _ as isize))).0;
-            let (tw, th) = ((size & 0xFFFF) as i32, ((size >> 16) & 0xFFFF) as i32);
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(strip, &mut rc);
-            let gap = (4.0 * self.scale()) as i32;
-            let (cx, cy) = if self.strip_vertical(strip) {
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let _ = GetMonitorInfoW(MonitorFromWindow(strip, MONITOR_DEFAULTTONEAREST), &mut mi);
-                let left_side = rc.left < (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
-                (if left_side { rc.right + gap } else { rc.left - tw - gap }, rc.top + (from + to) / 2 - th / 2)
-            } else {
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let _ = GetMonitorInfoW(MonitorFromWindow(strip, MONITOR_DEFAULTTONEAREST), &mut mi);
-                let above = rc.top - th - gap >= mi.rcMonitor.top;
-                (rc.left + (from + to) / 2 - tw / 2, if above { rc.top - th - gap } else { rc.bottom + gap })
-            };
-            let pos = ((cy as u32 & 0xFFFF) << 16) | (cx as u32 & 0xFFFF);
-            SendMessageW(self.tip, TTM_TRACKPOSITION, None, Some(LPARAM(pos as isize)));
-        }
-    }
-
-    fn tooltip_off(&mut self) {
-        if !self.tip.0.is_null() {
-            unsafe {
-                let mut ti = tool_info(self.main, &mut [0u16]);
-                SendMessageW(self.tip, TTM_TRACKACTIVATE, Some(WPARAM(0)), Some(LPARAM(&mut ti as *mut _ as isize)));
-            }
-        }
-    }
-
+    /// Closes the card and forgets what the mouse was on.
     fn hide_tip(&mut self) {
         self.set_hovered(HWND::default());
-        self.card_pinned = None;
         self.card_away = None;
-        self.card_scrub = None;
-        self.stop_watching_clicks();
         unsafe {
             let _ = KillTimer(Some(self.main), TIMER_AWAY);
         }
         self.hide_card();
         self.tracking = false;
         self.tip_for = None;
-        if !self.tip.0.is_null() {
-            unsafe {
-                let mut ti = tool_info(self.main, &mut [0u16]);
-                SendMessageW(self.tip, TTM_TRACKACTIVATE, Some(WPARAM(0)), Some(LPARAM(&mut ti as *mut _ as isize)));
-            }
-        }
     }
 
     /// After a menu closes, re-arm the strip under the cursor. `hide_tip` clears tracking, and if
@@ -5952,7 +3279,7 @@ impl App {
             return;
         }
         let strips: Vec<HWND> = std::iter::once(self.strip)
-            .chain(self.mirrors.iter().chain(&self.parked).chain(&self.sensor_strips).map(|m| m.1))
+            .chain(self.mirrors.iter().chain(&self.parked).map(|m| m.1))
             .collect();
         for strip in strips {
             if strip.0.is_null() || !unsafe { IsWindow(Some(strip)) }.as_bool() {
@@ -5970,697 +3297,9 @@ impl App {
 
     // ---- polling -------------------------------------------------------------------------------
 
-    fn start_poll(&mut self) {
-        if self.polling {
-            // A read (full or quick) is running: if this one is for a device change, do it right
-            // after, instead of losing it.
-            if self.devchange || self.forget {
-                self.pending_change = true;
-            }
-            return;
-        }
-        self.polling = true;
-        self.poll_alerts_valid = !self.alerts_suspended;
-        // Enumerate the devices again only when something may have changed; a periodic read
-        // reuses the device list (and still notices added / removed HID devices).
-        let rescan = !self.scanned || self.devchange || self.forget;
-        self.scanned = true;
-        dbg_log(&format!("poll started (device change: {}, rescan: {rescan}, interval: {} min)", self.devchange, refresh_minutes()));
-        ui::poll_async(self.main, WM_POLL_DONE, rescan);
-    }
-
-    /// Hardware whose state can change without a Windows device notification.
-    fn quick_hardware(&self) -> HashSet<(u16, u16)> {
-        let mut ids = self.offline_hw.clone();
-        ids.extend(self.devices.values().filter_map(|t| {
-            let s = &t.status;
-            let hw = s.hw?;
-            (s.asleep
-                || matches!(s.kind, DeviceKind::Headset | DeviceKind::Earbuds)
-                || prayerbar::drivers::mchose_modern::is_receiver(hw.0, hw.1))
-                .then_some(hw)
-        }));
-        ids
-    }
-
-    /// Quick read of headsets, sleeping devices and MCHOSE receiver charging states.
-    fn start_quick(&mut self) {
-        if self.polling || !refresh_on_change() {
-            return;
-        }
-        // MCHOSE mice keep using their receiver on a charging dock. Ask for status here too,
-        // instead of waiting for the full battery refresh interval (one minute by default).
-        let ids = self.quick_hardware();
-        // AirPods only broadcast their state: listen for a moment so a bud taken out of the case
-        // (or put back) shows within seconds.
-        let airpods = self.devices.keys().any(|k| k.starts_with("airpods:"));
-        if ids.is_empty() && !airpods {
-            return;
-        }
-        self.polling = true;
-        self.poll_alerts_valid = !self.alerts_suspended;
-        let ids: Vec<(u16, u16)> = ids.into_iter().collect();
-        dbg_log(&format!("quick read of {ids:04X?}{}", if airpods { " + AirPods" } else { "" }));
-        let ids2 = ids.clone();
-        QUICK_IDS.with(|q| *q.borrow_mut() = ids);
-        ui::run_async(self.main, WM_QUICK_DONE, move || {
-            let mut out = if ids2.is_empty() { Vec::new() } else { prayerbar::device::poll_hardware(&ids2) };
-            if airpods {
-                out.extend(prayerbar::device::poll_airpods());
-            }
-            out
-        });
-    }
-
-    /// Reads of joined connections become one logical device under the canonical key (#644).
-    /// One reading wins; levels are never averaged, and only one point per poll reaches the history.
-    fn canonicalize(&self, fresh: &mut Vec<DeviceStatus>) {
-        if self.merged.is_empty() {
-            return;
-        }
-        let roots: HashSet<String> = self.merged.values().cloned().collect();
-        for s in fresh.iter_mut() {
-            s.key = settings::resolve_merged(&self.merged, &s.key);
-        }
-        // Prefer a live reading with a level, then power, over an asleep / unknown one.
-        let rank = |s: &DeviceStatus| -> (u8, u8) {
-            let live = if s.connected && !s.asleep && s.percent >= 0 { 2 } else if s.connected { 1 } else { 0 };
-            (live, u8::from(s.charging || s.full))
-        };
-        let mut best: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for (i, s) in fresh.iter().enumerate() {
-            if !roots.contains(&s.key) {
-                continue;
-            }
-            match best.get(&s.key) {
-                Some(&j) if rank(&fresh[j]) >= rank(s) => {}
-                _ => {
-                    best.insert(s.key.clone(), i);
-                }
-            }
-        }
-        if best.is_empty() {
-            return;
-        }
-        let keep: HashSet<usize> = best.into_values().collect();
-        let mut out = Vec::with_capacity(keep.len());
-        for (i, s) in std::mem::take(fresh).into_iter().enumerate() {
-            if !roots.contains(&s.key) || keep.contains(&i) {
-                out.push(s);
-            }
-        }
-        *fresh = out;
-    }
-
-    /// A quick read sees only some connections of a joined device (#644): one that is off, asleep
-    /// or without a level must not replace a connection it did not read. When the connection shown
-    /// goes off itself, a full read looks for the others right after.
-    fn keep_other_connections(&mut self, fresh: &mut Vec<DeviceStatus>) {
-        let mut lost = false;
-        fresh.retain(|s| {
-            if !self.merged.values().any(|t| *t == s.key) {
-                return true;
-            }
-            let Some(shown) = self.devices.get(&s.key).map(|t| &t.status) else { return true };
-            if shown.hw == s.hw {
-                lost |= !s.connected;
-                return true;
-            }
-            s.connected && !s.asleep && s.percent >= 0
-        });
-        self.pending_change |= lost;
-    }
-
-    /// Merges a quick read: only devices behind the receivers in `ids` are updated or removed.
-    fn on_quick_result(&mut self, mut fresh: Vec<DeviceStatus>, ids: &[(u16, u16)]) {
-        self.polling = false;
-        apply_legacy_receiver_keys(&mut fresh);
-        self.canonicalize(&mut fresh);
-        self.keep_other_connections(&mut fresh);
-        let keys: HashSet<String> = fresh.iter().map(|s| s.key.clone()).collect();
-        self.devices.retain(|k, t| {
-            if self.merged.contains_key(k) {
-                return false; // a joined connection is now part of its target (#644)
-            }
-            let Some(hw) = t.status.hw else { return true };
-            if !ids.contains(&hw) || keys.contains(k) {
-                return true;
-            }
-            let present = prayerbar::device::hid_device_present(&t.status);
-            match prayerbar::device::missing_device(Some(hw), present, t.status.grace_sec, t.seen.elapsed().as_secs(), MIN_GRACE_SEC) {
-                Missing::Remove if self.kept.contains(k) => {
-                    t.status.asleep = true;
-                    true
-                }
-                Missing::Remove => false,
-                Missing::Asleep => {
-                    t.status.asleep = true;
-                    true
-                }
-                Missing::Keep => true,
-            }
-        });
-        for id in ids {
-            self.offline_hw.remove(id);
-        }
-        self.merge(fresh);
-        if std::mem::take(&mut self.pending_change) {
-            self.devchange = true;
-            self.start_poll();
-        }
-    }
-
-    /// Adds / updates the devices of a read; devices reporting "off" are removed and their
-    /// receiver is remembered for quick checks.
-    fn merge(&mut self, mut fresh: Vec<DeviceStatus>) {
-        self.doubt_zero(&mut fresh);
-        self.record_history(&fresh);
-        self.remember_devices(&fresh);
-        let now = Instant::now();
-        let check_alerts = self.poll_alerts_valid && !self.alerts_suspended;
-        for mut s in fresh {
-            if !self.order.contains(&s.key) {
-                self.order.push(s.key.clone());
-                settings::apply_order(&mut self.order, &self.saved_order);
-                self.reordered = true;
-            }
-            if !s.connected {
-                if let Some(hw) = s.hw {
-                    self.offline_hw.insert(hw);
-                }
-                match self.devices.get_mut(&s.key) {
-                    // Kept on the taskbar: dimmed, with the level it had.
-                    Some(t) if self.kept.contains(&s.key) => t.status.asleep = true,
-                    _ => {
-                        self.devices.remove(&s.key);
-                    }
-                }
-                continue;
-            }
-            if s.asleep && s.measured_at.is_none() {
-                s.measured_at = self.devices.get(&s.key).and_then(|t| t.status.measured_at);
-            }
-            let reported = std::mem::take(&mut s.name);
-            s.name = self.names.get(&s.key).cloned().unwrap_or_else(|| reported.clone());
-            // Ring style: a change of power state animates the bolt colour too — green -> blue at
-            // 100%, and blue -> the normal icon colour on unplug (never a detour back through green).
-            if self.ring || self.views.values().any(|v| v.lay.as_ref().is_some_and(|l| l.look.ring)) {
-                self.track_ring_power(&s, now);
-            }
-            if check_alerts {
-                let prefs = settings::battery_alerts(SETTINGS_KEY, &s.key);
-                if self.low_battery.check(&s, prefs) && !self.low_queue.contains(&s.key) {
-                    self.low_queue.push_back(s.key.clone());
-                }
-                self.vibrations.read(&s, prefs, now);
-            }
-            self.devices.insert(s.key.clone(), Tracked { status: s, seen: now, reported });
-        }
-        self.order.retain(|k| self.devices.contains_key(k));
-        self.vibrations.retain_live(|key| {
-            let s = &self.devices.get(key)?.status;
-            if s.connected && !s.asleep { s.vibration_product() } else { None }
-        });
-        self.schedule_vibration_poll();
-        self.show_next_low();
-        self.paint();
-        self.refresh_open_card(false);
-        self.send_to_dashboards();
-    }
-
-    /// Every device keeps its place: one seen for the first time goes to the far left (saved).
-    /// Devices are dated as seen (at most hourly), and those not seen for 7 days are forgotten.
-    fn remember_devices(&mut self, fresh: &[DeviceStatus]) {
-        let connected: Vec<String> = fresh.iter().filter(|s| s.connected && !s.key.starts_with("demo:")).map(|s| s.key.clone()).collect();
-        let new: Vec<String> = connected.iter().filter(|k| !self.saved_order.contains(k)).cloned().collect();
-        if !new.is_empty() {
-            self.saved_order = settings::with_new_first(&self.saved_order, &new);
-            settings::set_order(SETTINGS_KEY, &self.saved_order);
-            dbg_log(&format!("new devices placed first: {new:?}"));
-        }
-        // The dashboard lists every device with saved history, also the ones not here now.
-        for s in fresh.iter().filter(|s| s.connected && !s.key.starts_with("demo:")) {
-            let reported = self.devices.get(&s.key).map(|t| t.reported.clone()).unwrap_or_else(|| s.name.clone());
-            let line = prayerbar::dashboard::encode_status(&DeviceStatus { connected: false, percent: -1, ..s.clone() }, &reported);
-            let sig = (s.name.clone(), s.kind as u8, s.via.clone());
-            if self.known_saved.get(&s.key) != Some(&sig) && settings::set_known(SETTINGS_KEY, &s.key, &line) {
-                self.known_saved.insert(s.key.clone(), sig);
-            }
-        }
-        let now = prayerbar::history::now_secs();
-        let due: Vec<String> = connected.into_iter().filter(|k| self.seen_saved.get(k).is_none_or(|t| now.saturating_sub(*t) >= 3600)).collect();
-        if !due.is_empty() && settings::mark_seen(SETTINGS_KEY, &due, now) {
-            for k in due {
-                self.seen_saved.insert(k, now);
-            }
-        }
-        if now.saturating_sub(self.forgot_at) >= 3600 {
-            self.forgot_at = now;
-            let gone = settings::forget_unseen(SETTINGS_KEY, now);
-            if !gone.is_empty() {
-                dbg_log(&format!("forgot devices not seen for 7 days: {gone:?}"));
-                for k in &gone {
-                    self.known_saved.remove(k);
-                    self.seen_saved.remove(k);
-                    self.history.remove(k);
-                    self.low_battery.forget(k);
-                    self.vibrations.forget(k);
-                }
-                self.history.mark_dirty();
-                self.saved_order = settings::order(SETTINGS_KEY);
-                self.names = settings::names(SETTINGS_KEY);
-                self.merged = settings::merged_targets(SETTINGS_KEY);
-                self.hidden = settings::hidden(SETTINGS_KEY);
-            }
-        }
-    }
-
-    /// Two devices swap places on the strip (and in the menu); the order is saved.
-    fn swap_devices(&mut self, a: &str, b: &str) {
-        if a == b || self.lock_order {
-            return;
-        }
-        if a.starts_with(prayerbar::sysmon::SYS_PREFIX) {
-            let bar = self.bar_of(self.menu_on);
-            if let Some(strip) = self.sensor_strips.iter().find(|m| m.0 == bar).map(|m| m.1) {
-                let keys: Vec<String> = self.sensor_list(bar).into_iter().map(|s| s.key).collect();
-                let order = settings::swapped(&keys, &self.layout_of(strip).order, a, b);
-                self.change_layout(strip, true, |l| l.order = order);
-            }
-            return;
-        }
-        if self.own_layout(self.menu_on) {
-            let mut cur = self.order.clone();
-            let lay = self.layout_of(self.menu_on);
-            settings::apply_order(&mut cur, &lay.order);
-            let order = settings::swapped(&cur, &lay.order, a, b);
-            self.change_layout(self.menu_on, true, |l| l.order = order);
-            return;
-        }
-        self.saved_order = settings::swapped(&self.order, &self.saved_order, a, b);
-        settings::set_order(SETTINGS_KEY, &self.saved_order);
-        settings::apply_order(&mut self.order, &self.saved_order);
-        self.reordered = true;
-        self.card_cache.clear();
-        self.paint();
-    }
-
-    /// While dragging: `a` takes the place of `b`, the devices between shift by one (saved).
-    fn move_device(&mut self, a: &str, b: &str) {
-        if self.is_sensor(self.drag_on) {
-            let keys: Vec<String> = self.sensor_list(self.bar_of(self.drag_on)).into_iter().map(|s| s.key).collect();
-            let order = settings::moved(&keys, &self.layout_of(self.drag_on).order, a, b);
-            self.change_layout(self.drag_on, true, |l| l.order = order);
-            return;
-        }
-        if self.own_layout(self.drag_on) {
-            let mut cur = self.order.clone();
-            let lay = self.layout_of(self.drag_on);
-            settings::apply_order(&mut cur, &lay.order);
-            let order = settings::moved(&cur, &lay.order, a, b);
-            self.change_layout(self.drag_on, true, |l| l.order = order);
-            return;
-        }
-        self.saved_order = settings::moved(&self.order, &self.saved_order, a, b);
-        settings::set_order(SETTINGS_KEY, &self.saved_order);
-        settings::apply_order(&mut self.order, &self.saved_order);
-        self.reordered = true;
-        self.card_cache.clear();
-        self.paint();
-    }
-
-    /// The items on the strip this frame, in order: the visible devices, the "no devices found"
-    /// glyph once the first read found none (nothing before the first read), and the items that
-    /// are leaving, at their old place. Starts the appear / leave animations.
-    fn strip_items(&mut self, devices: &[DeviceStatus]) -> Vec<Item> {
-        let mut want: Vec<(String, Option<DeviceStatus>)> = devices.iter().map(|d| (d.key.clone(), Some(d.clone()))).collect();
-        if self.loaded && devices.is_empty() && !self.hide_empty {
-            want.push((NONE_KEY.into(), None));
-        }
-        if self.manual && self.polling {
-            want.push((REFRESH_KEY.into(), None));
-        }
-        arrive_and_leave(&mut self.shown, &mut self.presence, want)
-    }
-
-    /// Where each device is drawn along the strip this frame: (offset from its place, blur radius,
-    /// opacity 0-255). The dragged device follows the mouse; devices that changed places slide
-    /// from where they were drawn, blurred while they move, like the card's contents.
-    fn motion(&self, v: &mut View, keys: &[String], ranges: &[(i32, i32)], len: i32, s: f32, drag_here: bool) -> Vec<(i32, i32, u32)> {
-        let now = Instant::now();
-        let held = |k: &str| drag_here && self.drag.as_deref() == Some(k);
-        if std::mem::take(&mut v.reordered) {
-            for (k, r) in keys.iter().zip(ranges) {
-                if held(k) {
-                    continue;
-                }
-                if let Some(&was) = v.drawn_at.get(k) {
-                    // Positions are kept from the end of the strip (it is anchored there).
-                    let d = (len as f32 - was) - r.0 as f32;
-                    if d.abs() >= 1.0 {
-                        v.slides.insert(k.clone(), (d, now));
-                    }
-                }
-            }
-        }
-        v.slides.retain(|_, (_, t0)| (t0.elapsed().as_secs_f32() * 1000.0) < SLIDE_MS);
-        let mut out = Vec::with_capacity(keys.len());
-        v.starts.clear();
-        let before = std::mem::take(&mut v.drawn_at);
-        v.strip_len = len;
-        for (k, r) in keys.iter().zip(ranges) {
-            let (off, blur, alpha) = if held(k) {
-                // Held by the mouse, kept on the strip.
-                let want = self.drag_at - self.grab;
-                let at = want.clamp(0, (len - (r.1 - r.0)).max(0));
-                (at - r.0, 0, 200)
-            } else if let Some((d, t0)) = v.slides.get(k) {
-                let p: f32 = (t0.elapsed().as_secs_f32() * 1000.0 / SLIDE_MS).clamp(0.0, 1.0);
-                let left = (1.0f32 - p).powi(3); // ease-out: what is left of the way
-                let off = (d * left).round() as i32;
-                // Blur with the speed: strongest at the start, gone when it settles.
-                let blur = ((1.0 - p) * (1.0 - p) * 3.0 * s).round() as i32;
-                (off, blur.min((d.abs() / 4.0) as i32), 255)
-            } else if !self.presence.is_empty()
-                && let Some(&was) = before.get(k)
-            {
-                // Moved aside by a device appearing or leaving: blurred with its speed.
-                let moved = (was - (len - r.0) as f32).abs();
-                (0, ((moved / 2.0).round() as i32).min((3.0 * s).round() as i32), 255)
-            } else {
-                (0, 0, 255)
-            };
-            v.starts.insert(k.clone(), r.0);
-            v.drawn_at.insert(k.clone(), (len - (r.0 + off)) as f32);
-            out.push((off, blur, alpha));
-        }
-        out
-    }
-
-    /// Left button down on a strip: the device under the mouse can be dragged to another place.
-    fn start_drag(&mut self, strip: HWND, x: i32, y: i32) {
-        self.drag_moved = false;
-        if self.lock_order {
-            return;
-        }
-        let Some(v) = self.view(strip) else { return };
-        let x = if v.vertical { y } else { x };
-        let Some(i) = v.hits.iter().find(|h| x >= h.0 && x < h.1).map(|h| h.2) else { return };
-        let Some(key) = self.strip_device(strip, i).map(|d| d.key) else { return };
-        let Some(v) = self.view(strip) else { return };
-        let start = v.starts.get(&key).copied().unwrap_or(x);
-        self.drag_at = x;
-        self.grab = x - start;
-        self.drag = Some(key);
-        self.drag_on = strip;
-        unsafe {
-            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(strip);
-        }
-    }
-
-    /// While dragging: the device moves to the place under the mouse.
-    fn drag_to(&mut self, x: i32) {
-        let Some(key) = self.drag.clone() else { return };
-        if x == self.drag_at {
-            return;
-        }
-        self.drag_moved = true;
-        self.drag_at = x;
-        self.hide_tip();
-        let hits = self.view(self.drag_on).map(|v| v.hits.clone()).unwrap_or_default();
-        let hit = hits.iter().find(|h| x >= h.0 && x < h.1).copied();
-        let on = self.drag_on;
-        let mine = hits.iter().position(|h| self.strip_device(on, h.2).is_some_and(|d| d.key == key));
-        if let (Some((from, to, i)), Some(j)) = (hit, mine)
-            && let Some(other) = self.strip_device(on, i).map(|d| d.key)
-            && other != key
-        {
-            // Past the middle of the other device: it makes room (no flicker between two of
-            // different widths).
-            let mid = (from + to) / 2;
-            let k = hits.iter().position(|h| h.2 == i).unwrap_or(j);
-            if (k > j && x >= mid) || (k < j && x <= mid) {
-                self.move_device(&key, &other);
-                return;
-            }
-        }
-        self.paint();
-    }
-
-    fn end_drag(&mut self) {
-        if let Some(key) = self.drag.take() {
-            unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-            }
-            // Let go: the device slides into its place.
-            let on = self.drag_on;
-            if let Some(v) = self.view_mut(on)
-                && let (Some(&from_end), Some(&place)) = (v.drawn_at.get(&key), v.starts.get(&key))
-            {
-                let d = (v.strip_len as f32 - from_end) - place as f32;
-                if d.abs() >= 1.0 {
-                    v.slides.insert(key, (d, Instant::now()));
-                }
-            }
-            self.paint();
-        }
-    }
-
-    /// Deletes every measurement of a device; it is measured again from the next reading.
-    fn reset_history(&mut self, key: &str) {
-        self.history.flush();
-        self.history.remove(key);
-        self.history.mark_dirty();
-        self.save_history_now();
-        self.card_cache.clear();
-        prayerbar::dashboard::notify_history_changed();
-        dbg_log(&format!("measurements of {key} deleted"));
-    }
-
-    /// A level that drops to 0 % at once from more than a few percent is a misread more often than
-    /// an empty battery (e.g. a headset's status report while it wakes up: 64 %, 0 %, 64 % three
-    /// seconds later): it is shown and recorded only when the next reading says 0 % too; until then
-    /// the level before it stays.
-    fn doubt_zero(&mut self, fresh: &mut [DeviceStatus]) {
-        for s in fresh.iter_mut() {
-            // Flydigi's bottom step is a valid 0% and can be a 20-point jump on the Vader.
-            if !s.connected || s.percent != 0 || s.hw.is_some_and(|(vid, pid)| prayerbar::drivers::flydigi::supports(vid, pid)) {
-                self.zero_once.remove(&s.key);
-                continue;
-            }
-            let before = self.devices.get(&s.key).map(|t| t.status.percent).unwrap_or(-1);
-            if before > 5 && self.zero_once.insert(s.key.clone()) {
-                s.percent = before;
-                s.measured_at = self.devices.get(&s.key).and_then(|t| t.status.measured_at);
-            } else {
-                self.zero_once.remove(&s.key);
-            }
-        }
-    }
-
-    /// Phones with "Rising level means charging" (experimental): a level above the last one marks
-    /// the phone as charging until a level below the last one (e.g. 15 % saved, then 21 %:
-    /// charging, until 82 % is followed by 81 %). A level that stays the same keeps it charging
-    /// (Windows may just not report a new level), but not for longer than RISE_FLAT. The first
-    /// level compared is the last one saved.
-    fn infer_charging(&mut self, fresh: &mut [DeviceStatus]) {
-        for s in fresh.iter_mut() {
-            if s.kind != DeviceKind::Phone || s.percent < 0 || !s.connected || !settings::rise_charging(SETTINGS_KEY, &s.key) {
-                continue;
-            }
-            let saved = self.history.latest(&s.key).map(|p| p.level as i32);
-            let st = self.rising.entry(s.key.clone()).or_insert((saved.unwrap_or(s.percent), false, Instant::now()));
-            if s.percent > st.0 {
-                st.1 = true;
-                st.2 = Instant::now();
-            } else if s.percent < st.0 {
-                st.1 = false;
-                st.2 = Instant::now();
-            } else if st.2.elapsed() >= RISE_FLAT {
-                st.1 = false;
-            }
-            st.0 = s.percent;
-            if st.1 && !s.charging {
-                s.charging = true;
-                s.full = s.percent >= 100;
-            }
-        }
-    }
-
-    /// "Delete device" in the dashboard: forgets a disconnected device altogether (measurements,
-    /// settings and its entry). A device that is connected right now is left alone.
-    fn delete_device(&mut self, key: &str) {
-        if self.devices.get(key).is_some_and(|t| t.status.connected) {
-            return;
-        }
-        self.devices.remove(key);
-        self.order.retain(|k| k != key);
-        self.reset_history(key);
-        settings::forget_device(SETTINGS_KEY, key);
-        self.kept.remove(key);
-        self.low_battery.forget(key);
-        self.vibrations.forget(key);
-        self.saved_order = settings::order(SETTINGS_KEY);
-        self.names = settings::names(SETTINGS_KEY);
-        self.merged = settings::merged_targets(SETTINGS_KEY);
-        self.hidden = settings::hidden(SETTINGS_KEY);
-        self.paint();
-        self.send_to_dashboards();
-        dbg_log(&format!("device {key} deleted"));
-    }
-
-    /// Devices kept on the taskbar that are not there at start-up: shown dimmed with their last
-    /// saved level until they are read.
-    fn seed_kept(&mut self) {
-        for (key, line) in settings::known(SETTINGS_KEY) {
-            if !self.kept.contains(&key) || self.devices.contains_key(&key) || self.merged.contains_key(&key) {
-                continue;
-            }
-            let Some((mut s, reported)) = prayerbar::dashboard::decode_status(&line) else { continue };
-            s.key = key.clone();
-            s.name = self.names.get(&key).cloned().unwrap_or_else(|| reported.clone());
-            s.percent = self.history.latest(&key).map_or(-1, |p| p.level as i32);
-            (s.connected, s.asleep, s.charging, s.full) = (true, true, false, false);
-            self.order.push(key.clone());
-            self.devices.insert(key, Tracked { status: s, seen: Instant::now(), reported });
-        }
-        settings::apply_order(&mut self.order, &self.saved_order);
-    }
-
-    /// Fresh readings for open dashboards (they show the live level and state).
-    fn send_to_dashboards(&self) {
-        if prayerbar::dashboard::any_open() {
-            prayerbar::dashboard::send_statuses(self.main, &self.dashboard_devices());
-        }
-    }
-
-    /// The devices the dashboard lists: the ones read now (in the strip's order), then every other
-    /// device that has saved history, shown as not connected with its last saved level, and the
-    /// connections separated again, which have none but can be joined once more (#818).
-    fn dashboard_devices(&self) -> Vec<(DeviceStatus, String)> {
-        let mut list: Vec<(DeviceStatus, String)> =
-            self.order.iter().filter_map(|k| self.devices.get(k)).map(|t| (t.status.clone(), t.reported.clone())).collect();
-        for (key, line) in settings::known(SETTINGS_KEY) {
-            if list.iter().any(|(s, _)| s.key == key) {
-                continue;
-            }
-            let last = self.history.latest(&key);
-            if last.is_none() && !settings::was_separated(SETTINGS_KEY, &key) {
-                continue;
-            }
-            let Some((mut s, reported)) = prayerbar::dashboard::decode_status(&line) else { continue };
-            s.key = key;
-            if let Some(n) = self.names.get(&s.key) {
-                s.name = n.clone();
-            }
-            s.connected = false;
-            s.percent = last.map_or(-1, |p| p.level as i32);
-            s.charging = false;
-            list.push((s, reported));
-        }
-        list
-    }
-
-    /// Names chosen with "Rename device" were changed: show them everywhere.
-    fn reload_names(&mut self) {
-        self.names = settings::names(SETTINGS_KEY);
-        for (k, t) in self.devices.iter_mut() {
-            t.status.name = self.names.get(k).cloned().unwrap_or_else(|| t.reported.clone());
-        }
-        for s in self.sensors.iter_mut() {
-            s.status.name = self.names.get(&s.status.key).cloned().unwrap_or_else(|| s.status.kind.label_en().to_string());
-        }
-        self.card_cache.clear();
-        self.paint();
-        self.send_to_dashboards();
-    }
-
-    /// At the repeat deadline, get a fresh reading even if the regular interval is longer.
-    fn schedule_vibration_poll(&self) {
-        unsafe {
-            let _ = KillTimer(Some(self.main), TIMER_VIBRATION);
-            if let Some(due) = self.vibrations.next_deadline() {
-                let ms = due.saturating_duration_since(Instant::now()).as_millis().clamp(1, u32::MAX as u128) as u32;
-                SetTimer(Some(self.main), TIMER_VIBRATION, ms, None);
-            }
-        }
-    }
-
-    fn poll_for_vibration(&mut self) {
-        unsafe {
-            let _ = KillTimer(Some(self.main), TIMER_VIBRATION);
-            if self.vibrations.next_deadline().is_none() {
-                return;
-            }
-            if self.polling {
-                SetTimer(Some(self.main), TIMER_VIBRATION, 1000, None);
-            } else {
-                self.start_poll();
-            }
-        }
-    }
-
-    fn stop_alerts(&mut self) {
-        self.alerts_suspended = true;
-        self.poll_alerts_valid = false;
-        self.vibrations.shutdown();
-        self.schedule_vibration_poll();
-        for key in self.low_queue.drain(..) {
-            self.low_battery.forget(&key);
-        }
-    }
-
     fn notification_data(&mut self) -> NOTIFYICONDATAW {
         self.notify_uid = self.notify_uid.wrapping_add(1) | NOTIFY_UID;
         self.tray_data(self.notify_uid)
-    }
-
-    /// Shows a Windows notification (a balloon of a temporary notification-area icon, which
-    /// Windows 10 / 11 show as a toast). The icon is removed when the notification is gone.
-    fn notify_low(&mut self, name: &str, level: i32) -> bool {
-        let size = unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, windows::Win32::UI::HiDpi::GetDpiForSystem()) };
-        let Some(icon) = ui::number_icon(&level.to_string(), ui::low_color(self.light), level, size, self.light) else { return false };
-        let mut d = self.notification_data();
-        d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_INFO;
-        d.uCallbackMessage = WM_TRAY;
-        d.hIcon = icon;
-        d.dwInfoFlags = NIIF_WARNING;
-        ui::fill_wide(&mut d.szTip, &format!("{name}: {level}%"));
-        ui::fill_wide(&mut d.szInfoTitle, &trf("{name}: battery at {level}%", &[("name", name), ("level", &level.to_string())]));
-        ui::fill_wide(&mut d.szInfo, &tr("Charge it soon. To change this warning, open Battery alerts in the device menu."));
-        unsafe {
-            if !Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
-                let _ = DestroyIcon(icon);
-                return false;
-            }
-            self.notify_icon = Some(icon);
-            SetTimer(Some(self.main), TIMER_NOTIFY, 60_000, None);
-        }
-        dbg_log(&format!("low-battery notification: {name} {level}%"));
-        true
-    }
-
-    fn show_next_low(&mut self) {
-        if self.alerts_suspended || self.notify_icon.is_some() {
-            return;
-        }
-        while let Some(key) = self.low_queue.pop_front() {
-            let Some(t) = self.devices.get(&key) else {
-                self.low_battery.forget(&key);
-                continue;
-            };
-            let prefs = settings::battery_alerts(SETTINGS_KEY, &key);
-            let s = &t.status;
-            if !prefs.notify || s.asleep || !settings::is_low(s, prefs.notify_threshold as i32) {
-                self.low_battery.forget(&key);
-                continue;
-            }
-            let (name, percent) = (s.name.clone(), s.percent);
-            if self.notify_low(&name, percent) {
-                break;
-            }
-            self.low_battery.forget(&key);
-        }
     }
 
     /// Shows a Windows notification with the app's icon (see notify_low).
@@ -6683,7 +3322,6 @@ impl App {
         unsafe {
             if !Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
                 let _ = DestroyIcon(icon);
-                self.show_next_low();
                 return;
             }
             self.notify_icon = Some(icon);
@@ -6702,110 +3340,6 @@ impl App {
         }
     }
 
-    /// Menu refresh: `devices` = full rescan that drops devices that are gone right away;
-    /// otherwise only the battery levels are read again (devices keep their grace period).
-    fn manual_refresh(&mut self, devices: bool) {
-        self.forget |= devices;
-        self.manual = true;
-        self.start_poll();
-        self.paint(); // shows the ↻ indicator
-    }
-
-    fn on_result(&mut self, mut fresh: Vec<DeviceStatus>) {
-        apply_legacy_receiver_keys(&mut fresh);
-        fresh.extend(demo_devices());
-        self.infer_charging(&mut fresh);
-        self.canonicalize(&mut fresh);
-        self.polling = false;
-        self.loaded = true;
-        self.manual = false;
-        self.devchange = false;
-        if std::mem::take(&mut self.forget) {
-            self.devices.retain(|k, _| self.kept.contains(k));
-            self.order.retain(|k| self.kept.contains(k));
-        }
-        let keys: HashSet<String> = fresh.iter().map(|s| s.key.clone()).collect();
-        // A device missing from this read:
-        //  * read through a receiver / cable that is gone (unplugged): removed at once;
-        //  * read through hardware that is still there: the device itself sleeps or missed one
-        //    answer - keep the last value (dimmed while it sleeps) for its grace period;
-        //  * Bluetooth / BLE / XInput devices are only reported while connected, so missing
-        //    means disconnected: removed at once.
-        self.devices.retain(|k, t| {
-            if self.merged.contains_key(k) {
-                return false; // a joined connection is now part of its target (#644)
-            }
-            if keys.contains(k) {
-                return true;
-            }
-            let present = prayerbar::device::hid_device_present(&t.status);
-            match prayerbar::device::missing_device(t.status.hw, present, t.status.grace_sec, t.seen.elapsed().as_secs(), MIN_GRACE_SEC) {
-                Missing::Remove if self.kept.contains(k) => {
-                    t.status.asleep = true;
-                    true
-                }
-                Missing::Remove => false,
-                Missing::Asleep => {
-                    t.status.asleep = true;
-                    true
-                }
-                Missing::Keep => true,
-            }
-        });
-        self.offline_hw.clear();
-        self.vibrations.clear_deadlines();
-        self.merge(fresh);
-        let live: HashSet<String> = self.devices.keys().cloned().collect();
-        self.ring_charge.retain(|k, _| live.contains(k));
-        if std::mem::take(&mut self.pending_change) {
-            self.devchange = true;
-            self.start_poll();
-        }
-        if let Some(pair) = self.find_duplicate_pair() {
-            self.duplicate_prompt = Some(pair);
-            let _ = unsafe { PostMessageW(Some(self.main), WM_SAME_NAME_PROMPT, WPARAM(0), LPARAM(0)) };
-        }
-    }
-
-    /// Finds two connections the user sees under the same name: both live, or one live and one of
-    /// another kind that is off now (#818). One offer per pair is kept in
-    /// the registry, so a declined (or accepted) offer never comes back after a restart.
-    fn find_duplicate_pair(&self) -> Option<(String, String)> {
-        if !settings::same_name_prompt(SETTINGS_KEY) {
-            return None;
-        }
-        // Name -> keys; key -> (live, kind of connection).
-        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut links: HashMap<String, (bool, String)> = HashMap::new();
-        for (s, _) in self.dashboard_devices() {
-            let live = s.connected && !s.asleep;
-            if (s.connected && s.asleep) || s.key.starts_with("demo:") || settings::is_merged(&self.merged, &s.key) {
-                continue;
-            }
-            let name = s.name.trim();
-            if !name.is_empty() {
-                groups.entry(name.to_lowercase()).or_default().push(s.key.clone());
-                links.insert(s.key.clone(), (live, s.via.clone()));
-            }
-        }
-        groups.values().find_map(|keys| {
-            first_unasked_pair(keys, |a, b| {
-                let receiver = |key: &str| self.devices.get(key).and_then(|t| t.status.receiver.as_ref());
-                let same_receiver_family = receiver(a).zip(receiver(b)).is_some_and(|(a, b)| a.legacy_key == b.legacy_key);
-                same_receiver_family || !same_device_pair(&links[a], &links[b]) || settings::duplicate_prompt_asked(SETTINGS_KEY, a, b)
-            })
-        })
-    }
-}
-
-fn apply_legacy_receiver_keys(fresh: &mut [DeviceStatus]) {
-    for status in fresh {
-        if let Some(receiver) = &status.receiver
-            && settings::uses_legacy_receiver_key(SETTINGS_KEY, receiver.legacy_key, &status.key, receiver.only_receiver)
-        {
-            status.key = receiver.legacy_key.into();
-        }
-    }
 }
 
 /// The items of a widget that should show `want` and showed `shown` last time: what is new
@@ -6858,81 +3392,19 @@ fn arrive_and_leave(shown: &mut Vec<(String, Option<DeviceStatus>)>, presence: &
             vis += 1;
             vis - 1
         });
-        shown.push((key.clone(), dev.clone()));
-        out.push(Item { key, dev, vis: v, f: if done { 1.0 } else { f }, p: if done { 1.0 } else { p } });
+        shown.push((key, dev.clone()));
+        out.push(Item { dev, vis: v, f: if done { 1.0 } else { f }, p: if done { 1.0 } else { p } });
     }
     out
 }
 
-/// Whether two same-named connections (live, kind of connection) can be one device worth asking
-/// about: both live, or one live and the other of another kind (two units of the same model on
-/// the same kind of connection, one of them off, are left alone).
-fn same_device_pair(a: &(bool, String), b: &(bool, String)) -> bool {
-    (a.0 && b.0) || ((a.0 || b.0) && a.1 != b.1)
-}
-
-/// First pair of same-named connections whose offer has not been made yet (oldest keys first).
-fn first_unasked_pair(keys: &[String], asked: impl Fn(&str, &str) -> bool) -> Option<(String, String)> {
-    for i in 0..keys.len() {
-        for j in i + 1..keys.len() {
-            let (a, b) = if keys[i] <= keys[j] { (&keys[i], &keys[j]) } else { (&keys[j], &keys[i]) };
-            if !asked(a, b) {
-                return Some((a.clone(), b.clone()));
-            }
-        }
-    }
-    None
-}
-
 impl App {
-    /// The sensors' readings arrived (sysmon.rs): their widgets and an open sensor card are
-    /// drawn again.
-    fn on_sys_result(&mut self, mut fresh: Vec<Sensor>) {
-        let looks_on = self.sys_enabled || self.mirrors.iter().chain(self.parked.iter()).any(|m| self.look_for_bar(m.0).sensors);
-        if !looks_on {
-            return;
-        }
-        let first = self.sensors.is_empty();
-        for s in fresh.iter_mut() {
-            if let Some(name) = self.names.get(&s.status.key) {
-                s.status.name = name.clone();
-            }
-            let log = self.sensor_log.entry(s.status.key.clone()).or_default();
-            if log.len() >= prayerbar::sysmon::LOG_LEN {
-                log.pop_front();
-            }
-            log.push_back(s.status.percent.clamp(0, 100) as u8);
-        }
-        self.sensors = fresh;
-        self.sensor_seq += 1;
-        self.paint_sensors();
-        if first {
-            self.sync_sensor_strips();
-        }
-        self.refresh_open_card(true);
-    }
 
-    /// Redraws the open card at its current device's position after a read or a change in age.
-    fn refresh_open_card(&mut self, sensor: bool) {
-        let Some(key) = self.card_anim.content.as_ref().map(|c| c.key.clone()) else { return };
-        if !self.card_anim.visible || !self.card_anim.showing || sensor != key.starts_with(prayerbar::sysmon::SYS_PREFIX) {
-            return;
-        }
-        let strip = self.card_pinned.as_ref().map_or(self.tip_on, |p| p.1);
-        if self.is_sensor(strip) != sensor {
-            return;
-        }
-        let hit = self.view(strip).and_then(|v| v.hits.iter().find(|h| self.strip_device(strip, h.2).is_some_and(|d| d.key == key)).copied());
-        if let Some((from, to, i)) = hit {
-            self.show_card(i, strip, from, to);
-        }
-    }
 }
 
 impl App {
     /// Re-reads the taskbar theme and TaskbarOffset (start-up and WM_SETTINGCHANGE only).
     fn refresh_settings(&mut self) {
-        settings::forget_obsolete_merges(SETTINGS_KEY);
         self.light = ui::taskbar_is_light();
         self.offset = prayerbar::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffset").unwrap_or(0);
         let side = prayerbar::util::reg_get_dword(SETTINGS_KEY, "WidgetLeft").unwrap_or(0);
@@ -6941,15 +3413,7 @@ impl App {
         self.after_icons = side == SIDE_ICONS;
         self.free_x = prayerbar::util::reg_get_dword(SETTINGS_KEY, "WidgetFreeX").unwrap_or(0) as i32;
         self.mirroring = prayerbar::util::reg_get_dword(SETTINGS_KEY, "MirrorWidgets").is_none_or(|v| v != 0);
-        self.lock_order = prayerbar::util::reg_get_dword(SETTINGS_KEY, "LockDeviceOrder").unwrap_or(0) != 0;
-        self.charge_anim = prayerbar::util::reg_get_dword(SETTINGS_KEY, "ChargingAnimation").unwrap_or(0) != 0;
         self.grey_card = prayerbar::util::reg_get_dword(SETTINGS_KEY, "GreyCard").unwrap_or(0) != 0;
-        self.level_colors = prayerbar::util::reg_get_dword(SETTINGS_KEY, "LevelColors").unwrap_or(0) != 0;
-        self.ring = prayerbar::util::reg_get_dword(SETTINGS_KEY, "WidgetStyle").unwrap_or(0) == 1;
-        self.connection_icons = prayerbar::util::reg_get_dword(SETTINGS_KEY, "ConnectionIcons").unwrap_or(0) != 0;
-        settings::ORDER_LOCKED.store(self.lock_order, std::sync::atomic::Ordering::Relaxed);
-        self.hide_empty = prayerbar::util::reg_get_dword(SETTINGS_KEY, "HideWhenEmpty").unwrap_or(0) != 0;
-        self.sys_enabled = prayerbar::util::reg_get_dword(SETTINGS_KEY, "SystemStats").unwrap_or(0) != 0;
         self.offset_y = prayerbar::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffsetY").unwrap_or(0) as i32;
         self.background = prayerbar::util::reg_get_dword(SETTINGS_KEY, "WidgetBackground").unwrap_or(0) != 0;
         self.icons_mode = prayerbar::util::reg_get_dword(SETTINGS_KEY, "NotificationIcons").unwrap_or(0) != 0;
@@ -7101,7 +3565,7 @@ fn on_update_downloaded(main: HWND, result: Result<prayerbar::update::Verified, 
 /// (any release, also an older one; verified like an update).
 /// Opens a GitHub page in the default browser.
 fn open_url(url: &str) {
-    if !url.starts_with("https://github.com/") && url != DISCORD_URL && url != SUPPORT_URL {
+    if !url.starts_with("https://github.com/") {
         return;
     }
     unsafe {
@@ -7208,7 +3672,6 @@ fn watch_memory() {
     });
 }
 
-/// Battery refresh interval in minutes (menu choice, default 1 minute).
 /// The language chosen in the menu: a language code, or "" for Windows' language.
 fn language_choice() -> String {
     prayerbar::util::reg_get_string(SETTINGS_KEY, "Language").unwrap_or_default()
@@ -7227,30 +3690,6 @@ fn set_language(code: &str) {
         a.card_cache.clear();
         a.paint();
     });
-}
-
-fn refresh_minutes() -> u32 {
-    prayerbar::util::reg_get_dword(SETTINGS_KEY, "RefreshMinutes").filter(|m| INTERVALS.iter().any(|(v, _)| v == m)).unwrap_or(1)
-}
-
-/// Refresh when a device connects or disconnects (default on). Read from the registry once and
-/// cached (it is checked every few seconds); the menu updates the cache when it is toggled.
-static ON_CHANGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2); // 2 = not read yet
-
-fn ps_bluetooth() -> bool {
-    prayerbar::util::reg_get_dword(SETTINGS_KEY, prayerbar::drivers::playstation::BT_FULL_VALUE) == Some(1)
-}
-
-fn refresh_on_change() -> bool {
-    use std::sync::atomic::Ordering;
-    match ON_CHANGE.load(Ordering::Relaxed) {
-        2 => {
-            let on = prayerbar::util::reg_get_dword(SETTINGS_KEY, "RefreshOnDeviceChange").unwrap_or(1) != 0;
-            ON_CHANGE.store(on as u8, Ordering::Relaxed);
-            on
-        }
-        v => v != 0,
-    }
 }
 
 /// Check for updates when PrayerBar starts (default off).
@@ -7611,57 +4050,6 @@ fn is_our_strip(h: HWND) -> bool {
     }
 }
 
-/// "PrayerBar is free": shown once after a new installation.
-fn free_notice() {
-    let text = tr(FREE_NOTICE);
-    unsafe {
-        MessageBoxW(
-            None,
-            &windows::core::HSTRING::from(text),
-            &windows::core::HSTRING::from(tr("PrayerBar is free")),
-            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
-        );
-    }
-}
-
-const FREE_NOTICE: &str = n_("PrayerBar is free and will always stay free.\n\nNobody should ever pay for it. If you paid someone for PrayerBar, you were scammed: ask them for a refund.\n\nThe only official place to get it is the GitHub page: github.com/OWNER/PrayerBar\n\nMade with love by PrayerBar.");
-
-/// The label and seconds until it changes. The units match the dashboard's relative times.
-fn card_measurement_age(at: u64, now: u64) -> (String, u32) {
-    let elapsed = now.saturating_sub(at);
-    if elapsed < 90 {
-        return (tr("just now"), (90 - elapsed) as u32);
-    }
-    let (unit, step) = if elapsed < 3600 {
-        (n_("min"), 60)
-    } else if elapsed < 48 * 3600 {
-        (n_("h"), 3600)
-    } else {
-        (n_("d"), 86_400)
-    };
-    let age = trf("{time} ago", &[("time", &format!("{} {}", elapsed / step, tr(unit)))]);
-    (trf("measured {age}", &[("age", &age)]), (step - elapsed % step) as u32)
-}
-
-/// What the card of a device holds: (battery chart, time left). "Battery only" turns both off.
-fn card_opts(key: &str) -> (bool, bool) {
-    if settings::battery_only(SETTINGS_KEY, key) {
-        return (false, false);
-    }
-    (settings::card_chart(SETTINGS_KEY, key), settings::card_time(SETTINGS_KEY, key))
-}
-
-fn tool_info(owner: HWND, text: &mut [u16]) -> TTTOOLINFOW {
-    TTTOOLINFOW {
-        cbSize: size_of::<TTTOOLINFOW>() as u32,
-        uFlags: TTF_TRACK | TTF_ABSOLUTE,
-        hwnd: owner,
-        uId: 1,
-        lpszText: windows::core::PWSTR(text.as_mut_ptr()),
-        ..Default::default()
-    }
-}
-
 fn dbg_log(msg: &str) {
     if std::env::var_os("BH_DEBUG").is_some() {
         use std::io::Write;
@@ -7671,7 +4059,6 @@ fn dbg_log(msg: &str) {
     }
 }
 
-/// The right-click menu (strip and fallback icons): per-device warning levels, refresh options, exit.
 /// The taskbar is set to hide automatically.
 fn taskbar_autohides() -> bool {
     use windows::Win32::UI::Shell::{ABM_GETSTATE, APPBARDATA, SHAppBarMessage};
@@ -7703,106 +4090,28 @@ unsafe fn menu_owner(main: HWND, from: Option<HWND>) -> HWND {
     }
 }
 
-/// Windows' colour dialog, starting at `current`; None when cancelled.
-unsafe fn choose_color(owner: HWND, current: Option<(u8, u8, u8)>) -> Option<(u8, u8, u8)> {
-    use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
-    static CUSTOM: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0x00FF_FFFF; 16]);
-    let mut custom = CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).map(COLORREF);
-    let mut cc = CHOOSECOLORW {
-        lStructSize: size_of::<CHOOSECOLORW>() as u32,
-        hwndOwner: owner,
-        rgbResult: current.map(|(r, g, b)| rgb(r, g, b)).unwrap_or(COLORREF(0x00FF_FFFF)),
-        lpCustColors: custom.as_mut_ptr(),
-        Flags: CC_FULLOPEN | CC_RGBINIT,
-        ..Default::default()
-    };
-    let ok = unsafe { ChooseColorW(&mut cc) }.as_bool();
-    *CUSTOM.lock().unwrap_or_else(|e| e.into_inner()) = custom.map(|c| c.0);
-    let c = cc.rgbResult.0;
-    ok.then_some(((c & 0xFF) as u8, (c >> 8 & 0xFF) as u8, (c >> 16 & 0xFF) as u8))
-}
-
-/// Windows' file dialog for a device's own icon (#476); None when cancelled.
-unsafe fn choose_icon(owner: HWND) -> Option<String> {
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::UI::Controls::Dialogs::{
-        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW, GetOpenFileNameW,
-    };
-    let filter: Vec<u16> = "Icon files\0*.ico;*.png;*.bmp;*.gif;*.jpg;*.jpeg\0All files\0*.*\0\0".encode_utf16().collect();
-    let title: Vec<u16> = tr("Custom icon...").encode_utf16().chain(Some(0)).collect();
-    let mut file = vec![0u16; 32768];
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner,
-        lpstrFilter: PCWSTR::from_raw(filter.as_ptr()),
-        lpstrFile: PWSTR::from_raw(file.as_mut_ptr()),
-        nMaxFile: file.len() as u32,
-        lpstrTitle: PCWSTR::from_raw(title.as_ptr()),
-        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        ..Default::default()
-    };
-    if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
-        return None;
-    }
-    let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-    let path = String::from_utf16_lossy(&file[..n]);
-    (!path.is_empty()).then_some(path)
-}
-
 unsafe fn show_menu(from: Option<HWND>) {
     unsafe {
         // One menu at a time. While it is up, `MENU_OPEN` also keeps the widget from popping out
         // (see `place`): a second right-click here would nest menus and leave the flag out of sync.
         let Some(guard) = MenuGuard::enter() else { return };
-        let (main, devices, renamed, hidden, vertical) = with_app(|a| {
+        let main = with_app(|a| {
             a.hide_tip();
             a.menu_on = from.filter(|h| a.view(*h).is_some()).unwrap_or(a.strip);
-            let renamed: HashSet<String> = a.names.keys().cloned().collect();
-            // The devices, then the sensors when the widget the menu is on shows them.
-            let bar = a.bar_of(a.menu_on);
-            let look = a.look_for_bar(bar);
-            let mut devices = a.connected();
-            if look.sensors {
-                let order = a.sensor_layout(bar).order;
-                let mut sensors: Vec<DeviceStatus> = a.sensors.iter().map(|s| s.status.clone()).collect();
-                sensors.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
-                devices.extend(sensors);
-            }
-            (a.main, devices, renamed, look.hidden, a.vertical)
-        })
-        .unwrap_or_default();
-        // Known connections that are off now: they can be joined too (#818).
-        let off: Vec<DeviceStatus> = with_app(|a| {
-            a.dashboard_devices().into_iter().map(|d| d.0).filter(|d| !d.connected && !a.devices.contains_key(&d.key)).collect()
+            a.main
         })
         .unwrap_or_default();
         let dark = !ui::taskbar_is_light();
         let mut icons = ui::MenuIcons::new(main, dark);
         if let Ok(menu) = CreatePopupMenu() {
             ui::MenuIcons::check_or_icon(menu);
-            // The dashboard at once (it opens on the first device; the others are a click away).
-            let has_any = devices.iter().any(|d| !d.is_system()) || with_app(|a| !a.dashboard_devices().is_empty()).unwrap_or(false);
-            let _ = AppendMenuW(menu, MF_STRING | if has_any { MF_ENABLED } else { MF_GRAYED }, ID_DASHBOARD, &windows::core::HSTRING::from(tr("Dashboard...")));
-            icons.set(menu, ID_DASHBOARD as u32, false, ui::glyph::DASHBOARD);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-            // One submenu per device: dashboard, history, statistics, rename and its warnings.
-            settings::append_device_menus(menu, &devices, &off, SETTINGS_KEY, &renamed, &hidden, vertical, &mut icons);
-            if !devices.is_empty() {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-            }
-            let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH_DEVICES, &windows::core::HSTRING::from(tr("Refresh devices")));
-            icons.set(menu, ID_REFRESH_DEVICES as u32, false, ui::glyph::SYNC);
-            let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH_LEVELS, &windows::core::HSTRING::from(tr("Refresh battery levels")));
-            icons.set(menu, ID_REFRESH_LEVELS as u32, false, ui::glyph::REFRESH);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
             // Look of the widget: plate behind it, position, and which monitors show it.
-            let (choice, icons_mode, hide_empty, vertical_bar, look) =
-                with_app(|a| (a.choice.clone(), a.icons_mode, a.hide_empty, a.vertical, a.look_for_bar(a.bar_of(a.menu_on)))).unwrap_or_default();
+            let (choice, icons_mode, vertical_bar, look) =
+                with_app(|a| (a.choice.clone(), a.icons_mode, a.vertical, a.look_for_bar(a.bar_of(a.menu_on)))).unwrap_or_default();
             let (background, compact) = (look.background, look.compact);
             // The settings of the widget the menu was opened on (its own with "Mirror other widgets" off).
-            let (target, lay, mirroring, lock_order) =
-                with_app(|a| (a.menu_on, a.layout_of(a.menu_on), a.mirroring, a.lock_order)).unwrap_or_default();
+            let (target, lay, mirroring) = with_app(|a| (a.menu_on, a.layout_of(a.menu_on), a.mirroring)).unwrap_or_default();
             let (offset, offset_y, align_left) = (lay.offset, lay.offset_y, lay.side != SIDE_RIGHT);
             let others: Vec<(String, String)> =
                 secondary_taskbars().into_iter().take(ID_MONITOR_GONE - ID_MONITOR_FIRST).map(|b| (monitor_id(b), monitor_label(b))).collect();
@@ -7810,13 +4119,6 @@ unsafe fn show_menu(from: Option<HWND>) {
             // Widget: how and where the strip looks (#520).
             if let Ok(widget) = CreatePopupMenu() {
                 ui::MenuIcons::check_or_icon(widget);
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(!hide_empty),
-                    ID_SHOW_EMPTY,
-                    &windows::core::HSTRING::from(tr("Show the icon when no device is connected")),
-                );
-                icons.set(widget, ID_SHOW_EMPTY as u32, false, ui::glyph::NO_BATTERY);
                 let _ = AppendMenuW(
                     widget,
                     MF_STRING | check(icons_mode),
@@ -7876,9 +4178,6 @@ unsafe fn show_menu(from: Option<HWND>) {
                     &windows::core::HSTRING::from(tr("Icons above percentages (narrower)")),
                 );
                 icons.set(widget, ID_COMPACT as u32, false, ui::glyph::SHRINK);
-                let sys = look.sensors;
-                let _ = AppendMenuW(widget, MF_STRING | check(sys), ID_SYSTEM_STATS, &windows::core::HSTRING::from(tr("Show CPU, GPU and RAM")));
-                icons.set(widget, ID_SYSTEM_STATS as u32, false, ui::glyph::CHIP);
                 if let Ok(sub) = CreatePopupMenu() {
                     let mut checked = ID_POSITION_CUSTOM;
                     for (i, px) in POSITION_OFFSETS.iter().enumerate() {
@@ -7976,18 +4275,6 @@ unsafe fn show_menu(from: Option<HWND>) {
                     let _ = AppendMenuW(widget, MF_STRING | check(mirroring), ID_MIRRORING, &windows::core::HSTRING::from(tr("Mirror other widgets")));
                     icons.set(widget, ID_MIRRORING as u32, false, ui::glyph::COPY);
                 }
-                let _ = AppendMenuW(widget, MF_STRING | check(lock_order), ID_LOCK_ORDER, &windows::core::HSTRING::from(tr("Lock device positions")));
-                icons.set(widget, ID_LOCK_ORDER as u32, false, ui::glyph::LOCK);
-                let (charge_anim, ring, connection_icons) = (look.charge_anim, look.ring, look.badges);
-                let _ = AppendMenuW(widget, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                let _ = AppendMenuW(widget, MF_STRING | check(ring), ID_RING, &windows::core::HSTRING::from(tr("Ring style (icon inside a ring filled to the level)")));
-                icons.set(widget, ID_RING as u32, false, ui::glyph::RING);
-                let _ = AppendMenuW(widget, MF_STRING | check(charge_anim), ID_CHARGE_ANIM, &windows::core::HSTRING::from(tr("Charging animation")));
-                icons.set(widget, ID_CHARGE_ANIM as u32, false, ui::glyph::BOLT);
-                let _ = AppendMenuW(widget, MF_STRING | check(look.level_colors), ID_LEVEL_COLORS, &windows::core::HSTRING::from(tr("Colour by level (green, yellow, red)")));
-                icons.set(widget, ID_LEVEL_COLORS as u32, false, ui::glyph::COLOR);
-                let _ = AppendMenuW(widget, MF_STRING | check(connection_icons), ID_CONNECTION_ICONS, &windows::core::HSTRING::from(tr("Show connection icons")));
-                icons.set(widget, ID_CONNECTION_ICONS as u32, false, ui::glyph::WIFI);
                 let n = GetMenuItemCount(Some(menu));
                 let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, widget.0 as usize, &windows::core::HSTRING::from(tr("Widget")));
                 icons.set(menu, n as u32, true, ui::glyph::VIEW);
@@ -7995,28 +4282,6 @@ unsafe fn show_menu(from: Option<HWND>) {
             // Settings: reading, language, autostart and updates.
             if let Ok(settings_menu) = CreatePopupMenu() {
                 ui::MenuIcons::check_or_icon(settings_menu);
-                // How often the battery levels are read, and whether a device change triggers a read.
-                if let Ok(sub) = CreatePopupMenu() {
-                    let current = refresh_minutes();
-                    for (j, (m, label)) in INTERVALS.iter().enumerate() {
-                        let check = if *m == current { MF_CHECKED } else { MF_UNCHECKED };
-                        let _ = AppendMenuW(sub, MF_STRING | check, ID_INTERVAL_BASE + j, &windows::core::HSTRING::from(tr(label)));
-                    }
-                    let n = GetMenuItemCount(Some(settings_menu));
-                    let _ = AppendMenuW(settings_menu, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Refresh battery every")));
-                    icons.set(settings_menu, n as u32, true, ui::glyph::HISTORY);
-                }
-                let on_change = if refresh_on_change() { MF_CHECKED } else { MF_UNCHECKED };
-                let _ = AppendMenuW(settings_menu, MF_STRING | on_change, ID_ON_CHANGE, &windows::core::HSTRING::from(tr("Refresh when a device connects or disconnects")));
-                icons.set(settings_menu, ID_ON_CHANGE as u32, false, ui::glyph::USB);
-                let _ = AppendMenuW(
-                    settings_menu,
-                    MF_STRING | check(ps_bluetooth()),
-                    ID_PS_BLUETOOTH,
-                    &windows::core::HSTRING::from(tr("PlayStation battery over Bluetooth (some games then ignore the controller)")),
-                );
-                icons.set(settings_menu, ID_PS_BLUETOOTH as u32, false, ui::glyph::WIFI);
-                let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                 // Language: Windows' language, every built-in and user language, and a new one.
                 if let Ok(sub) = CreatePopupMenu() {
                     ui::MenuIcons::check_or_icon(sub);
@@ -8064,7 +4329,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                 let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, settings_menu.0 as usize, &windows::core::HSTRING::from(tr("Settings")));
                 icons.set(menu, n as u32, true, ui::glyph::SETTINGS);
             }
-            // Help: updates, other versions, device requests, the project's pages and the latest
+            // Help: updates, other versions, the project's page and the latest
             // releases (their pages; loaded in the background).
             if let Ok(sub) = CreatePopupMenu() {
                 ui::MenuIcons::check_or_icon(sub);
@@ -8074,15 +4339,9 @@ unsafe fn show_menu(from: Option<HWND>) {
                 icons.set(sub, ID_CHECK_UPDATES as u32, false, ui::glyph::DOWNLOAD);
                 let _ = AppendMenuW(sub, MF_STRING, ID_VERSIONS, &windows::core::HSTRING::from(tr("Install another version...")));
                 icons.set(sub, ID_VERSIONS as u32, false, ui::glyph::HISTORY);
-                let _ = AppendMenuW(sub, MF_STRING, ID_REQUEST, &windows::core::HSTRING::from(tr("Request support for a device...")));
-                icons.set(sub, ID_REQUEST as u32, false, ui::glyph::MAIL);
                 let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                 let _ = AppendMenuW(sub, MF_STRING, ID_HELP_GITHUB, &windows::core::HSTRING::from(tr("Go to the GitHub page")));
                 icons.set(sub, ID_HELP_GITHUB as u32, false, ui::glyph::INFO);
-                let _ = AppendMenuW(sub, MF_STRING, ID_HELP_DISCORD, &windows::core::HSTRING::from(tr("Join the Discord server")));
-                icons.set(sub, ID_HELP_DISCORD as u32, false, ui::glyph::CHAT);
-                let _ = AppendMenuW(sub, MF_STRING, ID_HELP_FREE, &windows::core::HSTRING::from(format!("{}  ♥", tr("PrayerBar is free and will stay free"))));
-                icons.set(sub, ID_HELP_FREE as u32, false, ui::glyph::HEART);
                 let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                 let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &windows::core::HSTRING::from(tr("Recent updates")));
                 let releases = recent_releases();
@@ -8139,24 +4398,12 @@ unsafe fn show_menu(from: Option<HWND>) {
                 ID_EXIT => {
                     let _ = DestroyWindow(main);
                 }
-                ID_REFRESH_DEVICES => {
-                    with_app(|a| a.manual_refresh(true));
-                }
-                ID_DASHBOARD => {
-                    if let Some((first, _)) = with_app(|a| a.dashboard_devices().into_iter().next()).flatten() {
-                        device_action(&first, settings::DeviceAction::Dashboard(0), &devices);
-                    }
-                }
-                ID_REFRESH_LEVELS => {
-                    with_app(|a| a.manual_refresh(false));
-                }
                 ID_CHECK_UPDATES => check_for_updates(main, false),
                 ID_VERSIONS => open_version_list(main),
                 ID_ICONS_MODE => {
                     let on = with_app(|a| {
                         a.icons_mode = !a.icons_mode;
                         save_dword("NotificationIcons", a.icons_mode as u32);
-                        a.sync_sensor_thread();
                         if a.icons_mode {
                             a.set_fallback(true);
                         } else {
@@ -8188,33 +4435,6 @@ unsafe fn show_menu(from: Option<HWND>) {
                 ID_POSITION_MOVE => {
                     with_app(|a| a.begin_move(target));
                 }
-                ID_RING => {
-                    with_app(|a| {
-                        a.set_look(target, None, |l| l.ring = !l.ring);
-                        a.pop_changed(target);
-                    });
-                }
-                ID_CHARGE_ANIM => {
-                    with_app(|a| a.set_look(target, None, |l| l.charge_anim = !l.charge_anim));
-                }
-                ID_LEVEL_COLORS => {
-                    with_app(|a| a.set_look(target, None, |l| l.level_colors = !l.level_colors));
-                }
-                ID_CONNECTION_ICONS => {
-                    with_app(|a| {
-                        let on = !a.look_for_bar(a.bar_of(target)).badges;
-                        // Same pop in both directions: appearing and disappearing.
-                        a.badge_at = Some((Instant::now(), on));
-                        a.set_look(target, None, |l| l.badges = on);
-                    });
-                }
-                ID_LOCK_ORDER => {
-                    with_app(|a| {
-                        a.lock_order = !a.lock_order;
-                        save_dword("LockDeviceOrder", a.lock_order as u32);
-                        settings::ORDER_LOCKED.store(a.lock_order, std::sync::atomic::Ordering::Relaxed);
-                    });
-                }
                 ID_MIRRORING => {
                     let on = !mirroring;
                     message(
@@ -8231,33 +4451,21 @@ unsafe fn show_menu(from: Option<HWND>) {
                                 if load_layout(bar, &lay.look).is_none() {
                                     let key = widget_key(bar);
                                     save_layout(&key, &lay);
-                                    settings::set_order(&key, &lay.order);
+                                    save_look(&key, &lay.look);
                                 }
                             }
                         }
                         a.mirroring = on;
                         save_dword("MirrorWidgets", on as u32);
-                        a.sensor_lays.borrow_mut().clear();
                         for v in a.views.values_mut() {
                             v.lay = None;
-                            v.reordered = true;
                         }
                         a.last_place = Default::default();
                         a.paint();
                         a.sync_mirrors();
                     });
                 }
-                ID_SHOW_EMPTY => {
-                    with_app(|a| {
-                        a.hide_empty = !a.hide_empty;
-                        save_dword("HideWhenEmpty", a.hide_empty as u32);
-                        a.paint();
-                        a.sync_app_icon();
-                    });
-                }
                 ID_HELP_GITHUB => open_url(&format!("https://github.com/{}", prayerbar::update::REPO)),
-                ID_HELP_DISCORD => open_url(DISCORD_URL),
-                ID_HELP_FREE => open_url(SUPPORT_URL),
                 id if (ID_HELP_RELEASE_FIRST..ID_HELP_RELEASE_FIRST + HELP_RELEASES).contains(&id) => {
                     if let Some((_, url)) = recent_releases().get(id - ID_HELP_RELEASE_FIRST) {
                         open_url(url);
@@ -8265,7 +4473,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                 }
                 ID_COMPACT => {
                     with_app(|a| {
-                        a.set_look(target, None, |l| l.compact = !l.compact);
+                        a.set_look(target, |l| l.compact = !l.compact);
                         a.pop_changed(target);
                     });
                 }
@@ -8277,10 +4485,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                     });
                 }
                 ID_BACKGROUND => {
-                    with_app(|a| a.set_look(target, None, |l| l.background = !l.background));
-                }
-                ID_SYSTEM_STATS => {
-                    with_app(|a| a.set_look(target, None, |l| l.sensors = !l.sensors));
+                    with_app(|a| a.set_look(target, |l| l.background = !l.background));
                 }
                 id if (ID_POSITION_FIRST..ID_POSITION_FIRST + POSITION_OFFSETS.len()).contains(&id) => {
                     with_app(|a| a.change_layout(target, true, |l| l.offset = POSITION_OFFSETS[id - ID_POSITION_FIRST]));
@@ -8346,7 +4551,6 @@ unsafe fn show_menu(from: Option<HWND>) {
                         );
                     }
                 }
-                ID_REQUEST => prayerbar::report_window::show(),
                 ID_LANG_AUTO => set_language(""),
                 id if (ID_LANG_FIRST..=ID_LANG_LAST).contains(&id) => {
                     if let Some((code, _)) = languages.get(id - ID_LANG_FIRST) {
@@ -8374,39 +4578,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                 }
-                ID_ON_CHANGE => {
-                    let on = !refresh_on_change();
-                    save_dword("RefreshOnDeviceChange", on as u32);
-                    ON_CHANGE.store(on as u8, std::sync::atomic::Ordering::Relaxed);
-                }
-                ID_PS_BLUETOOTH => {
-                    save_dword(prayerbar::drivers::playstation::BT_FULL_VALUE, !ps_bluetooth() as u32);
-                    with_app(|a| a.start_poll());
-                }
-                id if (ID_INTERVAL_BASE..ID_INTERVAL_BASE + INTERVALS.len()).contains(&id) => {
-                    let minutes = INTERVALS[id - ID_INTERVAL_BASE].0;
-                    save_dword("RefreshMinutes", minutes);
-                    SetTimer(Some(main), TIMER_POLL, minutes * 60_000, None);
-                }
-                id if id >= settings::MERGE_ID_BASE => {
-                    if let Some((dev, target)) = settings::decode_merge_id(id)
-                        && let (Some(a), Some(b)) = (devices.get(dev), devices.iter().chain(&off).nth(target))
-                    {
-                        // The menu hides Join on joined devices; a stale command must not rejoin
-                        // them either. Only Separate is offered until they are apart again.
-                        let merged = settings::merged_targets(SETTINGS_KEY);
-                        if !settings::is_merged(&merged, &a.key) && !settings::is_merged(&merged, &b.key) {
-                            join_devices(a, b);
-                        }
-                    }
-                }
-                id => {
-                    if let Some((dev, action)) = settings::decode_menu_id(id)
-                        && let Some(d) = devices.get(dev)
-                    {
-                        device_action(d, action, &devices);
-                    }
-                }
+                _ => {}
             }
         }
     }
@@ -8505,354 +4677,12 @@ fn glide_ease(t0: Instant) -> f32 {
 }
 
 
-/// "Reset measurements": asks first, then deletes the device's history.
+/// Said when a copy on another monitor has no room.
 const SHORT_ROOM_TEXT: &str = n_(
     "The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position."
 );
 const MIRROR_ON_TEXT: &str = n_("Mirror other widgets is on.\n\nThe widgets on all your taskbars now look and behave the same: moving the widget, changing its position or height, or dragging a device to another place on one taskbar changes every taskbar alike. Each widget is still drawn for its own monitor (its own scaling and resolution).");
 const MIRROR_OFF_TEXT: &str = n_("Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now.");
-
-const BATTERY_ONLY_QUESTION: &str = n_(
-    "Use Battery only for {name}?\n\nIts battery history and statistics are deleted, and from now on nothing is recorded or worked out for it: only its level is shown. This cannot be undone."
-);
-
-fn confirm_reset(main: HWND, d: &DeviceStatus) {
-    let text = prayerbar::dashboard::reset_question(&d.name);
-    let answer = unsafe {
-        MessageBoxW(
-            Some(main),
-            &windows::core::HSTRING::from(text),
-            &windows::core::HSTRING::from(tr("Reset measurements")),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
-        )
-    };
-    if answer == IDYES {
-        with_app(|a| a.reset_history(&d.key));
-    }
-}
-
-/// An item of a device's submenu was chosen.
-/// Drops a device's custom icon and redraws every widget (#476). Also used when the dashboard's
-/// "Use the built-in icon" button asks for it over WM_COPYDATA.
-fn reset_icon(key: &str) {
-    if let Some(old) = settings::icon_file(SETTINGS_KEY, key) {
-        prayerbar::custom_icon::forget(&old);
-    }
-    settings::clear_icon_file(SETTINGS_KEY, key);
-    with_app(|a| {
-        a.card_cache.clear();
-        a.paint();
-    });
-}
-
-fn device_action(d: &DeviceStatus, action: settings::DeviceAction, devices: &[DeviceStatus]) {
-    use settings::DeviceAction;
-    let reported = with_app(|a| a.devices.get(&d.key).map(|t| t.reported.clone())).flatten().unwrap_or_else(|| d.name.clone());
-    match action {
-        DeviceAction::Dashboard(tab) => {
-            // The dashboard reads the history file: write the latest readings first.
-            with_app(|a| a.save_history_now());
-            prayerbar::dashboard::open(d, &reported, tab);
-        }
-        DeviceAction::Rename => prayerbar::rename::open(d, &reported),
-        DeviceAction::ResetName => {
-            settings::set_name(SETTINGS_KEY, &d.key, None);
-            with_app(|a| a.reload_names());
-        }
-        DeviceAction::ToggleShown => {
-            with_app(|a| {
-                a.hide_tip();
-                let strip = a.menu_on;
-                let hide = !a.look_for_bar(a.bar_of(strip)).hidden.contains(&d.key);
-                a.set_look(strip, Some(&d.key), |l| {
-                    if hide {
-                        l.hidden.insert(d.key.clone());
-                    } else {
-                        l.hidden.remove(&d.key);
-                    }
-                });
-            });
-        }
-        DeviceAction::ToggleKeep => {
-            with_app(|a| {
-                let keep = !a.kept.contains(&d.key);
-                settings::set_kept(SETTINGS_KEY, &d.key, keep);
-                a.kept = settings::kept(SETTINGS_KEY);
-                if !keep {
-                    // Read again: one that is not there leaves the strip.
-                    a.manual_refresh(true);
-                }
-            });
-        }
-        DeviceAction::Hover(m) => {
-            settings::set_hover_mode(SETTINGS_KEY, &d.key, m);
-            with_app(|a| a.hide_tip());
-        }
-        DeviceAction::ToggleCardOnClick => {
-            let on = !settings::card_on_click(SETTINGS_KEY, &d.key);
-            settings::set_card_on_click(SETTINGS_KEY, &d.key, on);
-            dbg_log(&format!("menu: {} card_on_click={on}", d.key));
-            with_app(|a| a.hide_tip());
-        }
-        DeviceAction::CardDismiss(mode) => {
-            settings::set_card_dismiss(SETTINGS_KEY, &d.key, mode);
-            dbg_log(&format!("menu: {} card_dismiss={mode:?}", d.key));
-            with_app(|a| a.hide_tip());
-        }
-        DeviceAction::ToggleCardChart => {
-            settings::set_card_chart(SETTINGS_KEY, &d.key, !settings::card_chart(SETTINGS_KEY, &d.key));
-            with_app(|a| a.card_cache.clear());
-        }
-        DeviceAction::ToggleCardTime => {
-            settings::set_card_time(SETTINGS_KEY, &d.key, !settings::card_time(SETTINGS_KEY, &d.key));
-            with_app(|a| a.card_cache.clear());
-        }
-        DeviceAction::ToggleBatteryOnly => {
-            let on = !settings::battery_only(SETTINGS_KEY, &d.key);
-            // Turning it on deletes what was measured: asked first.
-            if on {
-                let Some(main) = with_app(|a| a.main) else { return };
-                let answer = unsafe {
-                    MessageBoxW(
-                        Some(main),
-                        &windows::core::HSTRING::from(trf(BATTERY_ONLY_QUESTION, &[("name", &d.name)])),
-                        &windows::core::HSTRING::from(tr("Battery only")),
-                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
-                    )
-                };
-                if answer != IDYES {
-                    return;
-                }
-            }
-            settings::set_battery_only(SETTINGS_KEY, &d.key, on);
-            with_app(|a| {
-                if on {
-                    a.reset_history(&d.key);
-                }
-                a.card_cache.clear();
-            });
-        }
-        DeviceAction::ToggleGlow => {
-            settings::set_glow(SETTINGS_KEY, &d.key, !settings::glow(SETTINGS_KEY, &d.key));
-            with_app(|a| a.paint());
-        }
-        DeviceAction::ToggleRiseCharging => {
-            settings::set_rise_charging(SETTINGS_KEY, &d.key, !settings::rise_charging(SETTINGS_KEY, &d.key));
-            with_app(|a| {
-                a.rising.remove(&d.key);
-                a.card_cache.clear();
-            });
-        }
-        DeviceAction::BatteryAlerts => {
-            let Some(main) = with_app(|a| a.main) else { return };
-            let saved = prayerbar::alerts_dialog::show(main, d, SETTINGS_KEY, &|pattern| {
-                with_app(|a| {
-                    let product = d.vibration_product().ok_or(PlaybackError::Unmatched)?;
-                    let live = a.devices.get(&d.key).is_some_and(|t| t.status.connected && !t.status.asleep && t.status.vibration_product() == Some(product));
-                    if !live || a.alerts_suspended {
-                        return Err(PlaybackError::Unmatched);
-                    }
-                    a.vibrations.start(&d.key, product, pattern, true)
-                })
-                .unwrap_or(Err(PlaybackError::Device))
-            });
-            with_app(|a| {
-                a.vibrations.cancel_key(&d.key, true);
-                if saved {
-                    a.vibrations.cancel_key(&d.key, false);
-                    a.pending_change |= a.polling;
-                    a.start_poll();
-                }
-            });
-        }
-        DeviceAction::IconColor(c) => {
-            settings::set_icon_color(SETTINGS_KEY, &d.key, c);
-            with_app(|a| {
-                a.card_cache.clear();
-                a.paint();
-            });
-        }
-        DeviceAction::CustomColor => {
-            let Some(main) = with_app(|a| a.main) else { return };
-            let current = settings::icon_rgb(settings::icon_color(SETTINGS_KEY, &d.key), d.vid);
-            if let Some((r, g, b)) = unsafe { choose_color(main, current) } {
-                settings::set_icon_color(SETTINGS_KEY, &d.key, settings::IconColor::Rgb(r, g, b));
-                with_app(|a| {
-                    a.card_cache.clear();
-                    a.paint();
-                });
-            }
-        }
-        DeviceAction::Buds(style) => {
-            settings::set_buds_style(SETTINGS_KEY, &d.key, style);
-            with_app(|a| a.paint());
-        }
-        DeviceAction::ToggleRedIcon => {
-            settings::set_red_icon(SETTINGS_KEY, &d.key, !settings::red_icon(SETTINGS_KEY, &d.key));
-            with_app(|a| {
-                a.card_cache.clear();
-                a.paint();
-            });
-        }
-        DeviceAction::Threshold(level) => {
-            settings::set_threshold(SETTINGS_KEY, &d.key, level);
-            with_app(|a| {
-                a.card_cache.clear();
-                a.paint();
-            });
-        }
-        DeviceAction::Move(on) => {
-            let Some(i) = devices.iter().position(|x| x.key == d.key) else { return };
-            let j = if on { i + 1 } else { i.wrapping_sub(1) };
-            if let Some(other) = devices.get(j) {
-                with_app(|a| a.swap_devices(&d.key, &other.key));
-            }
-        }
-        DeviceAction::Unmerge => separate_device(&d.key),
-        DeviceAction::ToggleSameNamePrompt => {
-            settings::set_same_name_prompt(SETTINGS_KEY, !settings::same_name_prompt(SETTINGS_KEY));
-            with_app(|a| a.paint());
-        }
-        DeviceAction::CustomIcon => {
-            let Some(main) = with_app(|a| a.main) else { return };
-            let Some(path) = (unsafe { choose_icon(main) }) else { return };
-            prayerbar::custom_icon::forget(&path); // the file may have changed since it failed
-            if prayerbar::custom_icon::load(&path, 64).is_none() {
-                message(main, &tr("The file could not be read as an image."), MB_ICONWARNING);
-                return;
-            }
-            if let Some(old) = settings::icon_file(SETTINGS_KEY, &d.key) {
-                prayerbar::custom_icon::forget(&old);
-            }
-            settings::set_icon_file(SETTINGS_KEY, &d.key, &path);
-            with_app(|a| {
-                a.card_cache.clear();
-                a.paint();
-            });
-        }
-        DeviceAction::ResetIcon => reset_icon(&d.key),
-        DeviceAction::ResetHistory => {
-            if let Some(main) = with_app(|a| a.main) {
-                confirm_reset(main, d);
-            }
-        }
-    }
-}
-
-/// Joins two connections of one physical device into one logical device (#644). The second one
-/// keeps its key, history and settings; the first one's readings and settings are moved under it.
-fn join_devices(from: &DeviceStatus, to: &DeviceStatus) {
-    let Some(main) = with_app(|a| a.main) else { return };
-    let mut question = trf(
-        "Join \"{a}\" and \"{b}\" as one device?\n\nTheir battery history and settings are combined under \"{b}\". Both connections then show one device. They can be separated again from the device menu, which brings back their battery history from before the join.",
-        &[("a", &from.name), ("b", &to.name)],
-    );
-    // A mouse joined into a keyboard by mistake was easy to do (#818).
-    if from.kind != to.kind && ![from.kind, to.kind].contains(&DeviceKind::Other) {
-        question = format!("{}\n\n{question}", tr("These are different kinds of device. Join them only if they are two connections of one device."));
-    }
-    let answer = unsafe {
-        MessageBoxW(
-            Some(main),
-            &windows::core::HSTRING::from(question),
-            &windows::core::HSTRING::from(tr("Join with another connection")),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
-        )
-    };
-    if answer == IDYES {
-        perform_join(from, to);
-        if !to.connected {
-            // Read again: the live connection now shows under the one that is off.
-            with_app(|a| a.manual_refresh(true));
-        }
-    }
-}
-
-/// The one-time offer found by a poll. It is marked as made before the question, so a "No", a
-/// closed dialog or a crash afterwards cannot bring it back. `join_devices` then asks the same
-/// question a user gets from the menu, without a second confirmation.
-fn on_same_name_prompt() {
-    let Some((a, b)) = with_app(|app| app.duplicate_prompt.take()).flatten() else {
-        return;
-    };
-    settings::mark_duplicate_prompt_asked(SETTINGS_KEY, &a, &b);
-    let Some(list) = with_app(|app| app.dashboard_devices()) else { return };
-    let find = |key: &str| list.iter().find(|d| d.0.key == key).map(|d| d.0.clone());
-    if let (Some(x), Some(y)) = (find(&a), find(&b)) {
-        // The live connection is joined into the one that is off, whichever key sorts first.
-        let (from, to) = if y.connected && !x.connected { (y, x) } else { (x, y) };
-        join_devices(&from, &to);
-    }
-}
-
-fn perform_join(from: &DeviceStatus, to: &DeviceStatus) {
-    with_app(|a| {
-        a.save_history_now();
-        // Both as they were, for a separation; the kept one from before its first join only.
-        if !settings::merged_targets(SETTINGS_KEY).values().any(|t| *t == to.key) {
-            a.history.keep_before_join(&to.key);
-        }
-        a.history.keep_before_join(&from.key);
-        a.history.merge_series(&from.key, &to.key, prayerbar::history::gap_limit(refresh_minutes()));
-        a.history.mark_dirty();
-        a.save_history_now();
-        prayerbar::dashboard::notify_history_changed();
-    });
-    settings::move_device_settings(SETTINGS_KEY, &from.key, &to.key);
-    settings::set_merged(SETTINGS_KEY, &from.key, &to.key);
-    settings::clear_separated(SETTINGS_KEY, &from.key);
-    settings::clear_separated(SETTINGS_KEY, &to.key);
-    reload_after_merge();
-}
-
-/// Undoes a join (#644). The menu entry is on the kept device, so clear every connection joined into
-/// it. Both connections get an invisible "already separated" mark, their settings come back, and so do
-/// their measurements from before the join; those taken since are dropped (a chart spanning the
-/// joined and separated readings is nonsense).
-fn separate_device(key: &str) {
-    let map = settings::merged_targets(SETTINGS_KEY);
-    let mut keys = settings::merged_members(&map, key);
-    if keys.is_empty() {
-        return; // the hidden mark already stopped a repeated separation
-    }
-    if !keys.iter().any(|k| k == key) {
-        keys.push(key.to_string());
-    }
-    for member in &keys {
-        settings::clear_merged(SETTINGS_KEY, member);
-        if let Some(target) = map.get(member) {
-            settings::restore_device_settings(SETTINGS_KEY, member, target);
-        }
-    }
-    settings::mark_separated(SETTINGS_KEY, &keys);
-    with_app(|a| {
-        for k in &keys {
-            a.history.back_to_before_join(k);
-        }
-        a.history.mark_dirty();
-        a.save_history_now();
-        a.card_cache.clear();
-        prayerbar::dashboard::notify_history_changed();
-    });
-    reload_after_merge();
-    // The joined connection was removed from the strip while merged. Read again right away so both
-    // devices appear at once instead of waiting for the next interval.
-    with_app(|a| a.manual_refresh(true));
-}
-
-fn reload_after_merge() {
-    with_app(|a| {
-        // Joining and separating change what is saved about a connection: write it again.
-        a.known_saved.clear();
-        a.merged = settings::merged_targets(SETTINGS_KEY);
-        a.names = settings::names(SETTINGS_KEY);
-        a.hidden = settings::hidden(SETTINGS_KEY);
-        a.saved_order = settings::order(SETTINGS_KEY);
-        a.card_cache.clear();
-        a.paint();
-        a.send_to_dashboards();
-    });
-}
 
 // ---- window procedures -------------------------------------------------------------------------
 
@@ -8941,79 +4771,9 @@ fn compact_lines(pieces: &[(Option<usize>, i32)]) -> (i32, i32) {
     (icon, row)
 }
 
-/// A horizontal widget's room, with the ring style tried before giving up: `fits` as it is drawn
-/// now, `full` (asked only while it is drawn as rings) whether the user's style fits again.
-/// Returns (drawn as rings from now on, there is room).
-fn squeeze_step(can_squeeze: bool, squeezed: bool, fits: bool, full: impl FnOnce() -> bool) -> (bool, bool) {
-    match (can_squeeze, squeezed) {
-        (false, _) => (false, fits),
-        // Not decided yet when it does not fit: the rings are tried first.
-        (true, false) => (!fits, true),
-        (true, true) if full() => (false, true),
-        (true, true) => (true, fits),
-    }
-}
-
-/// Text shown when hovering a device, short: "PRO 2 LIGHTSPEED: 96%" (+ charging / asleep).
+/// Text shown for an entry in a notification-area icon's tooltip: "PrayerBar: Asr 1h 12m".
 fn tip_of(d: &DeviceStatus) -> String {
-    let level = d.level();
-    let numeric = level.ends_with('%');
-    let state = if d.asleep {
-        format!(" ({})", tr("asleep"))
-    } else if d.is_full() && numeric {
-        format!(" ({})", tr("full"))
-    } else if d.charging && numeric {
-        format!(" ({})", tr("charging"))
-    } else {
-        String::new()
-    };
-    // The CPU also says its temperature: "CPU: 87% · 65 °C".
-    let temp = if d.is_system() && d.temp >= 0 { format!(" · {} °C", d.temp) } else { String::new() };
-    format!("{}: {level}{state}{temp}", d.name)
-}
-
-/// `left` of a widget `w` wide moved clear of the span `other`: before it when widgets are placed
-/// from the right end, else after it; unchanged when they don't overlap.
-fn beside(left: i32, w: i32, other: (i32, i32), gap: i32, from_right: bool) -> i32 {
-    if left + w + gap <= other.0 || left >= other.1 + gap {
-        left
-    } else if from_right {
-        (other.0 - gap - w).max(0)
-    } else {
-        other.1 + gap
-    }
-}
-
-/// The sensors' widget dropped this close (px at 100 %) to the devices' one stays beside it.
-const DOCK_NEAR: f32 = 24.0;
-/// Before the devices' widget (left of it), or after it.
-const DOCK_BEFORE: u32 = 1;
-const DOCK_AFTER: u32 = 2;
-
-/// Where a widget spanning `own` was dropped, next to the devices' one spanning `devices`.
-fn dock_at(own: (i32, i32), devices: (i32, i32), near: i32) -> u32 {
-    if (devices.0 - own.1).abs() <= near {
-        DOCK_BEFORE
-    } else if (own.0 - devices.1).abs() <= near {
-        DOCK_AFTER
-    } else {
-        0
-    }
-}
-
-/// `left` of the sensors' widget (`w` wide, placed by `lay`) with the devices' widget at
-/// `devices`: beside it when docked there (before it when there is no room left of `end`, the
-/// notification area), else only moved when they would overlap.
-fn clear_of_devices(left: i32, w: i32, devices: (i32, i32), gap: i32, lay: &Layout, end: i32) -> i32 {
-    let before = (devices.0 - gap - w).max(0);
-    match (lay.side == SIDE_FREE, lay.dock) {
-        (true, DOCK_BEFORE) => before,
-        (true, DOCK_AFTER) if devices.1 + gap + w <= end => devices.1 + gap,
-        (true, DOCK_AFTER) => before,
-        // Moved by hand: it gives way to the side it is on.
-        (true, _) => beside(left, w, devices, gap, 2 * left + w < devices.0 + devices.1),
-        (false, _) => beside(left, w, devices, gap, lay.side == SIDE_RIGHT),
-    }
+    format!("{}: {}", d.name, d.level())
 }
 
 /// Placed pieces (x, y, shown), total height, device rows (from, to, device).
@@ -9235,7 +4995,7 @@ extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     unsafe {
         match msg {
             WM_MOUSEMOVE => {
-                with_app(|a| a.card_mouse());
+                with_app(|a| a.card_away = None);
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
@@ -9245,20 +5005,6 @@ extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
-    }
-}
-
-/// WH_MOUSE_LL runs on the thread that installed it, from its message loop, so it can safely use
-/// `with_app`. It is installed only while a card is waiting for an outside click.
-extern "system" fn click_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if code == HC_ACTION as i32 && (wp.0 as u32 == WM_LBUTTONDOWN || wp.0 as u32 == WM_RBUTTONDOWN) {
-            let mut pt = POINT::default();
-            if GetCursorPos(&mut pt).is_ok() {
-                with_app(|a| a.outside_click(pt));
-            }
-        }
-        CallNextHookEx(None, code, wp, lp)
     }
 }
 
@@ -9337,7 +5083,6 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     with_app(|a| a.end_move(false));
                     return LRESULT(0);
                 }
-                with_app(|a| a.end_drag());
                 show_menu(Some(hwnd));
                 LRESULT(0)
             }
@@ -9345,30 +5090,12 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 with_app(|a| {
                     if a.moving.is_some() {
                         a.end_move(true);
-                        a.drag_moved = true; // placing the widget is not a click on a device
-                    } else {
-                        a.start_drag(hwnd, (lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
-                with_app(|a| {
-                    let moved = a.drag_moved;
-                    a.end_drag();
-                    if !moved {
-                        a.click_device(hwnd, x, y);
                     }
                 });
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                with_app(|a| {
-                    a.drag = None;
-                    a.drag_moved = true;
-                    a.end_move(true);
-                });
+                with_app(|a| a.end_move(true));
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -9384,61 +5111,16 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 prayerbar::window_results::open(hwnd);
                 LRESULT(0)
             }
-            WM_POLL_DONE => {
-                let Some(devices) = prayerbar::window_results::take(hwnd, msg, wp) else { return LRESULT(0) };
-                with_app(|a| a.on_result(devices));
-                LRESULT(0)
-            }
-            WM_SAME_NAME_PROMPT => {
-                on_same_name_prompt();
-                LRESULT(0)
-            }
-            WM_RESQUEEZE => {
-                // To rings for lack of room, or back: pops in like the menu's switch.
-                with_app(|a| {
-                    a.paint();
-                    let changed = std::mem::take(&mut *a.resqueezed.borrow_mut());
-                    for strip in changed {
-                        if IsWindowVisible(strip).as_bool() {
-                            a.start_pop(strip, false);
-                        }
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_SYS_DONE => {
-                // The system sensors (CPU, GPU, RAM) read again: sysmon.rs's own thread.
-                if let Some(sensors) = prayerbar::window_results::take(hwnd, msg, wp) {
-                    with_app(|a| a.on_sys_result(sensors));
-                }
-                LRESULT(0)
-            }
             WM_TIMER if wp.0 == TIMER_CARD => {
                 with_app(|a| a.card_step());
                 LRESULT(0)
             }
-            WM_TIMER if wp.0 == TIMER_CARD_AGE => {
-                let _ = KillTimer(Some(hwnd), TIMER_CARD_AGE);
-                with_app(|a| a.refresh_open_card(false));
-                LRESULT(0)
-            }
             WM_TIMER => {
                 with_app(|a| match wp.0 {
-                    TIMER_POLL => a.start_poll(),
-                    TIMER_DEVCHANGE => {
-                        let _ = KillTimer(Some(hwnd), TIMER_DEVCHANGE);
-                        a.devchange = true;
-                        a.start_poll();
-                    }
-                    TIMER_QUICK => a.start_quick(),
-                    TIMER_VIBRATION => a.poll_for_vibration(),
-                    TIMER_NOTIFY => {
-                        a.end_notify();
-                        a.show_next_low();
-                    }
+                    TIMER_POLL => a.refresh(),
+                    TIMER_NOTIFY => a.end_notify(),
                     TIMER_AWAY => a.away_step(),
-                    TIMER_SLIDE | TIMER_CHARGE | TIMER_BADGE => a.paint(),
-                    TIMER_RING_CHARGE => a.paint_levels(),
+                    TIMER_SLIDE | TIMER_LEVEL => a.paint(),
                     TIMER_MIRROR_IN => a.mirror_in_step(),
                     TIMER_GLIDE => a.glide_step(),
                     TIMER_LEFT_PROBE => {
@@ -9450,9 +5132,6 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         a.place();
                         for i in 0..a.mirrors.len() {
                             a.place_mirror_at(i);
-                        }
-                        for (bar, strip) in a.sensor_strips.clone() {
-                            a.place_widget(bar, strip);
                         }
                     }
                     TIMER_UPDATED => {
@@ -9469,39 +5148,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         let _ = KillTimer(Some(hwnd), TIMER_AUTO_UPDATE);
                         auto_check(hwnd);
                     }
-                    TIMER_BTWATCH => {
-                        // Bluetooth connect / disconnect does not add or remove device nodes, so
-                        // Windows sends no device-change message for it: compare a signature.
-                        if refresh_on_change() {
-                            let sig = prayerbar::drivers::bluetooth::connection_signature();
-                            if sig != a.bt_sig {
-                                a.bt_sig = sig;
-                                SetTimer(Some(hwnd), TIMER_DEVCHANGE, 1500, None);
-                            }
-                        }
-                    }
                     _ => a.tick(),
                 });
-                LRESULT(0)
-            }
-            // A device was plugged in / removed (USB receiver, cable, Bluetooth link) or the PC woke
-            // up: read again once things settle, if the user left that option on.
-            // A device was plugged in or removed (HID interface arrival / removal, or any device
-            // node change): read again once things settle, if the user left that option on.
-            WM_DEVICECHANGE_MSG if matches!(wp.0, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
-                if wp.0 == DBT_DEVICEREMOVECOMPLETE {
-                    with_app(|a| a.vibrations.cancel_active());
-                }
-                prayerbar::drivers::bluetooth::forget_paired(); // paired devices are device nodes
-                if refresh_on_change() {
-                    SetTimer(Some(hwnd), TIMER_DEVCHANGE, 1500, None);
-                }
-                LRESULT(1)
-            }
-            WM_QUICK_DONE => {
-                let Some(devices) = prayerbar::window_results::take(hwnd, msg, wp) else { return LRESULT(0) };
-                let ids = QUICK_IDS.with(|q| std::mem::take(&mut *q.borrow_mut()));
-                with_app(|a| a.on_quick_result(devices, &ids));
                 LRESULT(0)
             }
             WM_FOREGROUND => {
@@ -9509,7 +5157,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     if a.strip_popup {
                         a.place();
                     }
-                    if !a.mirrors.is_empty() || !a.sensor_strips.is_empty() {
+                    if !a.mirrors.is_empty() {
                         a.sync_mirrors();
                     }
                 });
@@ -9553,7 +5201,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_TRAY if wp.0 as u32 & 0xF000_0000 == NOTIFY_UID => {
-                // The low-battery notification closed or was clicked: its icon goes.
+                // A notification closed or was clicked: its icon goes.
                 const NIN_BALLOONHIDE: u32 = 0x403;
                 const NIN_BALLOONTIMEOUT: u32 = 0x404;
                 const NIN_BALLOONUSERCLICK: u32 = 0x405;
@@ -9561,7 +5209,6 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     with_app(|a| {
                         if wp.0 as u32 == a.notify_uid {
                             a.end_notify();
-                            a.show_next_low();
                         }
                     });
                 }
@@ -9581,56 +5228,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
-            WM_COPYDATA => {
-                // From a dashboard: delete a device's measurements (it asked the user already).
-                let cds = &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
-                if cds.dwData == prayerbar::dashboard::COPY_RESET && !cds.lpData.is_null() {
-                    let key = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
-                    with_app(|a| a.reset_history(&key));
-                } else if cds.dwData == prayerbar::dashboard::COPY_DELETE && !cds.lpData.is_null() {
-                    let key = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
-                    with_app(|a| a.delete_device(&key));
-                } else if cds.dwData == prayerbar::dashboard::COPY_RESET_ICON && !cds.lpData.is_null() {
-                    let key = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
-                    reset_icon(&key);
-                } else if cds.dwData == prayerbar::dashboard::COPY_HELLO {
-                    // A dashboard just opened: it gets every device right away (its device bar).
-                    with_app(|a| a.send_to_dashboards());
-                }
-                LRESULT(1)
-            }
-            WM_HISTORY_SAVED => {
-                with_app(|a| a.finish_history_save());
-                LRESULT(0)
-            }
-            // Sign-out, restart or shutdown: write the history before the process is ended.
-            WM_ENDSESSION if wp.0 != 0 => {
-                with_app(|a| {
-                    a.stop_alerts();
-                    a.save_history_now();
-                });
-                LRESULT(0)
-            }
-            WM_POWERBROADCAST if wp.0 == PBT_APMSUSPEND => {
-                with_app(|a| {
-                    a.stop_alerts();
-                    a.save_history_now();
-                });
-                LRESULT(1)
-            }
             WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC => {
-                with_app(|a| a.alerts_suspended = false);
-                if refresh_on_change() {
-                    SetTimer(Some(hwnd), TIMER_DEVCHANGE, 5000, None);
-                }
+                with_app(|a| a.refresh());
                 LRESULT(1)
             }
             WM_TIMECHANGE => {
-                prayerbar::dashboard::time_zone_changed();
-                with_app(|a| {
-                    a.card_cache.clear();
-                    a.refresh_open_card(false);
-                });
+                with_app(|a| a.refresh());
                 LRESULT(0)
             }
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
@@ -9642,10 +5245,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_DESTROY => {
                 prayerbar::window_results::close(hwnd);
-                prayerbar::sysmon::set_enabled(false);
                 with_app(|a| {
-                    a.stop_alerts();
-                    a.save_history_now();
                     a.end_notify();
                     a.tray_space.clear(a.main);
                     if !a.strip.0.is_null() {
@@ -9657,7 +5257,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             _ => {
-                let (tc, nm, sh) = with_app(|a| (a.taskbar_created, a.names_msg, a.shell_msg)).unwrap_or((0, 0, 0));
+                let (tc, sh) = with_app(|a| (a.taskbar_created, a.shell_msg)).unwrap_or((0, 0));
                 if sh != 0 && msg == sh {
                     // A window opened or closed: its task button comes or goes, so with the widget
                     // next to the taskbar icons, look again soon (the button animates in).
@@ -9668,19 +5268,13 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                                 // A widget beside the icons follows them, so it looks several
                                 // times. Next to the clock the buttons matter only if they reach
                                 // it: one look, once the new one has animated in.
-                                let follows = std::iter::once(a.strip)
-                                    .chain(a.mirrors.iter().chain(&a.sensor_strips).map(|m| m.1))
-                                    .any(|strip| a.layout_of(strip).side != SIDE_RIGHT);
+                                let follows = std::iter::once(a.strip).chain(a.mirrors.iter().map(|m| m.1)).any(|strip| a.layout_of(strip).side != SIDE_RIGHT);
                                 let (looks, every) = if follows { (LEFT_PROBES, 200) } else { (1, 900) };
                                 a.left_probes = looks;
                                 SetTimer(Some(hwnd), TIMER_LEFT_PROBE, every, None);
                             }
                         });
                     }
-                    return LRESULT(0);
-                }
-                if nm != 0 && msg == nm {
-                    with_app(|a| a.reload_names());
                     return LRESULT(0);
                 }
                 if tc != 0 && msg == tc {
@@ -9709,12 +5303,6 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 fn main() {
     unsafe {
         prayerbar::i18n::set_language(&language_choice());
-        // `--report`: only the "Request support for a device" window (also while PrayerBar runs).
-        if std::env::args().any(|a| a == "--report") {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            prayerbar::report_window::run_standalone();
-            return;
-        }
         // `--releases`: the Help menu's list, fetched in a process that ends right after.
         if std::env::args().any(|a| a == "--releases") {
             fetch_releases();
@@ -9723,24 +5311,6 @@ fn main() {
         // `--update-check`: the automatic check, in a process that ends right after.
         if std::env::args().any(|a| a == "--update-check") {
             std::process::exit(update_check_code(&prayerbar::update::check()));
-        }
-        // `--listen VID:PID`: diagnostic recording of a device's HID reports (see listen.rs).
-        let args: Vec<String> = std::env::args().collect();
-        // `--dashboard <tab> <device>` / `--rename <device>`: windows opened from the device menu,
-        // each in its own short-lived process.
-        if let Some(i) = args.iter().position(|a| a == "--dashboard") {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            prayerbar::dashboard::run_standalone(&args[i + 1..]);
-            return;
-        }
-        if let Some(i) = args.iter().position(|a| a == "--rename") {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            prayerbar::rename::run_standalone(&args[i + 1..]);
-            return;
-        }
-        if let Some(i) = args.iter().position(|a| a == "--listen") {
-            prayerbar::listen::run(args.get(i + 1).map(|s| s.as_str()));
-            return;
         }
         // One instance only (diagnostic runs with BH_DEBUG may start a second one for testing).
         // GetLastError must be read right after CreateMutexW: reading an environment variable that
@@ -9776,15 +5346,6 @@ fn main() {
             return;
         };
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
-        // Arrival / removal of any HID device (USB receivers, cables, Bluetooth HID links) is
-        // reported to this window even though it is hidden.
-        let mut filter = DEV_BROADCAST_DEVICEINTERFACE_W {
-            dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
-            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
-            dbcc_classguid: windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid(),
-            ..Default::default()
-        };
-        let _ = RegisterDeviceNotificationW(HANDLE(main.0), &mut filter as *mut _ as *const c_void, DEVICE_NOTIFY_WINDOW_HANDLE);
         with_app(|a| {
             a.main = main;
             a.taskbar_created = taskbar_created;
@@ -9792,15 +5353,6 @@ fn main() {
                 a.shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
             }
             a.refresh_settings();
-            a.create_tooltip();
-            a.history = prayerbar::history::History::load(EDITION, SETTINGS_KEY);
-            a.names = settings::names(SETTINGS_KEY);
-            a.merged = settings::merged_targets(SETTINGS_KEY);
-            a.hidden = settings::hidden(SETTINGS_KEY);
-            a.saved_order = settings::order(SETTINGS_KEY);
-            a.names_msg = prayerbar::rename::names_changed_message();
-            a.kept = settings::kept(SETTINGS_KEY);
-            a.seed_kept();
             // BH_FORCE_FALLBACK (diagnostics): start with notification-area icons. Otherwise the
             // fallback is decided by tick() after FALLBACK_AFTER_TICKS, so a taskbar that is not
             // ready yet at sign-in does not make icons flash up for a second.
@@ -9811,12 +5363,9 @@ fn main() {
                 // widget appears on all taskbars together as soon as their places are known.
                 a.sync_mirrors();
             }
-            a.bt_sig = prayerbar::drivers::bluetooth::connection_signature();
-            a.start_poll();
-            prayerbar::sysmon::init(main, WM_SYS_DONE);
-            a.sync_sensor_thread();
+            a.refresh();
         });
-        SetTimer(Some(main), TIMER_POLL, refresh_minutes() * 60_000, None);
+        SetTimer(Some(main), TIMER_POLL, POLL_MS, None);
         SetTimer(Some(main), TIMER_PLACE, 1000, None);
         // Copies hide over full-screen windows at once, not only at the next placement tick.
         let _ = windows::Win32::UI::Accessibility::SetWinEventHook(
@@ -9828,20 +5377,12 @@ fn main() {
             0,
             WINEVENT_OUTOFCONTEXT,
         );
-        SetTimer(Some(main), TIMER_BTWATCH, 3000, None);
-        SetTimer(Some(main), TIMER_QUICK, QUICK_MS, None);
         if auto_update() {
             SetTimer(Some(main), TIMER_AUTO_UPDATE, AUTO_UPDATE_DELAY_MS, None);
         }
         // The Help menu's latest releases, asked for now, so they are there the first time the
         // menu opens (not "Loading...").
         let _ = recent_releases();
-        // Started by the setup after a new installation: say once that PrayerBar is free (people
-        // were found selling it). Its own thread, so the strip keeps working while it is open.
-        if prayerbar::util::reg_get_string(SETTINGS_KEY, "FreeNotice").is_some() {
-            prayerbar::util::reg_delete_value(SETTINGS_KEY, "FreeNotice");
-            std::thread::spawn(free_notice);
-        }
         // Started by the setup after an update: say so once.
         if let Some(old) = prayerbar::util::reg_get_string(SETTINGS_KEY, "UpdatedFrom") {
             prayerbar::util::reg_delete_value(SETTINGS_KEY, "UpdatedFrom");
@@ -9853,14 +5394,9 @@ fn main() {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            // Tab / Enter / Esc in the "Request support for a device" window.
-            if prayerbar::report_window::pre_translate(&msg) {
-                continue;
-            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        with_app(|a| a.stop_watching_clicks());
     }
 }
 
@@ -9899,31 +5435,6 @@ mod tests {
     }
 
     #[test]
-    fn same_name_offer_is_made_once_per_pair() {
-        let keys = vec!["b".to_string(), "a".to_string(), "c".to_string()];
-        assert_eq!(first_unasked_pair(&keys, |_, _| false), Some(("a".into(), "b".into())));
-        assert_eq!(
-            first_unasked_pair(&keys, |a, b| a == "a" && b == "b"),
-            Some(("b".into(), "c".into()))
-        );
-        assert_eq!(first_unasked_pair(&keys, |_, _| true), None);
-        assert_eq!(first_unasked_pair(&keys[..1], |_, _| false), None);
-    }
-
-    #[test]
-    fn a_moving_device_level_repaints_every_widget() {
-        let t0 = Instant::now();
-        let mut rings = HashMap::new();
-        ring_step(&mut rings, "sys:cpu", 0.1, t0);
-        ring_step(&mut rings, "sys:cpu", 0.5, t0);
-        ring_step(&mut rings, "mouse", 0.9, t0);
-        assert!(only_sensors_move(&rings, t0));
-        ring_step(&mut rings, "mouse", 0.8, t0);
-        assert!(!only_sensors_move(&rings, t0));
-        assert!(only_sensors_move(&rings, t0 + std::time::Duration::from_secs(1)));
-    }
-
-    #[test]
     fn a_changing_level_slides_only_what_changed() {
         // Two columns, two rows: the first column stays, the second one changes.
         let old = Mask { w: 2, h: 2, a: vec![9, 0, 9, 200] };
@@ -9933,67 +5444,11 @@ mod tests {
         // Half-way up: the old ink a row higher, the new one coming from below.
         assert_eq!(slide_mask(&old, &new, true, 0.5).a, vec![9, 100, 9, 50]);
         assert_eq!(slide_mask(&old, &new, false, 0.5).a, vec![9, 0, 9, 0]);
-
-        let (mut rings, t0) = (HashMap::new(), Instant::now());
-        assert_eq!(ring_step(&mut rings, "a", 0.5, t0), 0.5);
-        assert_eq!(ring_step(&mut rings, "a", 0.9, t0), 0.5);
-        let done = t0 + std::time::Duration::from_secs(1);
-        assert_eq!(ring_step(&mut rings, "a", 0.9, done), 0.9);
-        assert!(!rings["a"].going(done));
-    }
-
-    #[test]
-    fn a_docked_widget_follows_the_devices() {
-        let free = |dock| Layout { side: SIDE_FREE, dock, ..Default::default() };
-        assert_eq!(dock_at((100, 190), (200, 300), 24), DOCK_BEFORE);
-        assert_eq!(dock_at((310, 400), (200, 300), 24), DOCK_AFTER);
-        assert_eq!(dock_at((10, 100), (200, 300), 24), 0);
-        // The devices' widget grew or shrank: the docked one stays next to it.
-        assert_eq!(clear_of_devices(100, 90, (150, 300), 4, &free(DOCK_BEFORE), 500), 56);
-        assert_eq!(clear_of_devices(100, 90, (250, 300), 4, &free(DOCK_BEFORE), 500), 156);
-        assert_eq!(clear_of_devices(100, 90, (200, 260), 4, &free(DOCK_AFTER), 500), 264);
-        assert_eq!(clear_of_devices(100, 90, (300, 480), 4, &free(DOCK_AFTER), 500), 206);
-        // Put elsewhere: only moved out of the way.
-        assert_eq!(clear_of_devices(10, 90, (200, 300), 4, &free(0), 500), 10);
-        assert_eq!(clear_of_devices(150, 90, (200, 300), 4, &free(0), 500), 106);
-        assert_eq!(clear_of_devices(280, 90, (200, 300), 4, &free(0), 500), 304);
-    }
-
-    #[test]
-    fn sensors_keep_clear_of_the_devices() {
-        // Right side: left of the device widget; left side: right of it; apart: unchanged.
-        assert_eq!(beside(900, 100, (880, 1000), 4, true), 776);
-        assert_eq!(beside(6, 100, (6, 200), 4, false), 204);
-        assert_eq!(beside(500, 100, (880, 1000), 4, true), 500);
-    }
-
-    #[test]
-    fn a_look_keeps_its_switches_in_order() {
-        let look = Look { compact: true, sensors: true, ..Default::default() };
-        assert_eq!(look.switches(), [false, true, false, false, false, true, false]);
-        assert_eq!(Look::from_switches(look.switches(), HashSet::new()), look);
-        let look = Look { level_colors: true, ..Default::default() };
-        assert_eq!(look.switches(), [false, false, false, false, false, false, true]);
-        assert_eq!(Look::from_switches(look.switches(), HashSet::new()), look);
-    }
-
-    #[test]
-    fn rings_are_tried_before_giving_up() {
-        let never = || panic!("not asked");
-        // Fits as chosen; no room as chosen: rings first, still counted as room.
-        assert_eq!(squeeze_step(true, false, true, never), (false, true));
-        assert_eq!(squeeze_step(true, false, false, never), (true, true));
-        // As rings: fits or not; back as chosen once that fits.
-        assert_eq!(squeeze_step(true, true, true, || false), (true, true));
-        assert_eq!(squeeze_step(true, true, false, || false), (true, false));
-        assert_eq!(squeeze_step(true, true, true, || true), (false, true));
-        // Ring style already chosen: nothing narrower to try.
-        assert_eq!(squeeze_step(false, false, false, never), (false, false));
     }
 
     #[test]
     fn compact_levels_share_one_line() {
-        // A mouse (tall icon) and a charging keyboard (short icon, a bolt beside its level).
+        // An entry with a tall icon and one with a short icon and a third piece beside its text.
         let pieces = [(Some(0), 20), (Some(0), 9), (Some(1), 12), (Some(1), 9), (Some(1), 13), (None, 30)];
         assert_eq!(compact_lines(&pieces), (20, 13));
         assert_eq!(compact_lines(&[(Some(0), 28)]), (0, 0));
@@ -10011,130 +5466,11 @@ mod tests {
     }
 
     #[test]
-    fn card_measurement_age_advances_until_a_fresh_reading() {
-        let captured = 1_795_300_000;
-        for (elapsed, text, next) in [
-            (0, "just now", 90),
-            (89, "just now", 1),
-            (90, "measured 1 min ago", 30),
-            (4 * 60 + 5, "measured 4 min ago", 55),
-            (3599, "measured 59 min ago", 1),
-            (3600, "measured 1 h ago", 3600),
-            (2 * 3600, "measured 2 h ago", 3600),
-            (48 * 3600 - 1, "measured 47 h ago", 1),
-            (48 * 3600, "measured 2 d ago", 86_400),
-        ] {
-            assert_eq!(card_measurement_age(captured, captured + elapsed), (text.into(), next));
-        }
-        let awake = captured + 3600;
-        assert_eq!(card_measurement_age(awake, awake), ("just now".into(), 90));
-        assert_eq!(card_measurement_age(captured, captured - 60), ("just now".into(), 90));
-    }
-
-    #[test]
-    fn card_measurement_fits_the_free_space_beside_the_level() {
-        for scale in [1.0, 1.5, 2.0] {
-            let px = |v: f32| (v * scale).round() as i32;
-            let f = Fonts::new(scale);
-            let level = mask("100%", f.card_big, true);
-            let room = px(300.0) - 2 * px(16.0) - level.w - px(12.0);
-            for text in ["измерено 59 мин назад", "vor 59 Min. gemessen"] {
-                let full = mask(text, f.card_small, true);
-                let shown = card_age_mask(text, f.card_small, true, room).unwrap();
-                assert_eq!(shown.w, full.w);
-                assert!(shown.w <= room);
-
-                let narrow = room / 2;
-                let shortened = card_age_mask(text, f.card_small, true, narrow).unwrap();
-                assert!(shortened.w <= narrow);
-                assert!(shortened.w < full.w);
-            }
-            assert!(card_age_mask("just now", f.card_small, true, 0).is_none());
-        }
-    }
-
-    #[test]
-    fn a_connection_that_is_off_pairs_only_with_another_kind() {
-        let c = |live, via: &str| (live, via.to_string());
-        assert!(same_device_pair(&c(true, "USB"), &c(true, "USB")));
-        assert!(same_device_pair(&c(true, "Bluetooth"), &c(false, "2.4 GHz receiver")));
-        assert!(!same_device_pair(&c(true, "Bluetooth"), &c(false, "Bluetooth")));
-        assert!(!same_device_pair(&c(false, "Bluetooth"), &c(false, "USB")));
-    }
-
-    #[test]
     fn stale_room_answer_is_forgotten_when_placement_is_skipped() {
         let app = App::default();
         app.rooms.borrow_mut().insert(42, false);
         app.forget_room(HWND(42 as *mut _));
         assert!(app.rooms.borrow().is_empty());
-    }
-
-    #[test]
-    fn old_click_mode_is_a_normal_hover_card() {
-        assert_eq!(hover_card_mode(settings::HoverMode::Click), settings::HoverMode::Card);
-        assert_eq!(hover_card_mode(settings::HoverMode::Tip), settings::HoverMode::Tip);
-        assert_eq!(hover_card_mode(settings::HoverMode::Off), settings::HoverMode::Off);
-    }
-
-    #[test]
-    fn clicked_card_waits_for_a_click_by_default() {
-        use settings::CardDismiss::{Away, OutsideClick};
-        assert!(closes_when_away(false, OutsideClick)); // a hover card always follows the mouse
-        assert!(closes_when_away(true, Away));
-        assert!(!closes_when_away(true, OutsideClick));
-    }
-
-    #[test]
-    fn card_on_click_keeps_hover_quiet() {
-        use settings::HoverMode::{Card, Click, Off, Tip};
-        // Checked: nothing opens while the mouse merely passes over the device.
-        for mode in [Card, Tip, Off, Click] {
-            assert!(!hover_shows_popup(mode, true));
-        }
-        assert!(hover_shows_popup(Card, false));
-        assert!(hover_shows_popup(Tip, false));
-        assert!(hover_shows_popup(Click, false));
-        assert!(!hover_shows_popup(Off, false));
-    }
-
-    #[test]
-    fn ring_and_bolt_turn_blue_once_full() {
-        let dev = |percent, charging, full| DeviceStatus { percent, charging, full, ..Default::default() };
-        for light in [false, true] {
-            assert_eq!(App::ring_power_color(&dev(62, true, false), light), ui::charging_color(light));
-            assert_eq!(App::ring_power_color(&dev(100, true, false), light), ui::full_color(light));
-            assert_eq!(App::ring_power_color(&dev(100, true, true), light), ui::full_color(light));
-        }
-    }
-
-    #[test]
-    fn ring_colour_animates_charging_to_full_and_full_straight_to_normal() {
-        let light = false;
-        let base = rgb(255, 255, 255);
-        let t0 = Instant::now();
-        let half = t0 + std::time::Duration::from_millis(500);
-        let mut app = App::default();
-        let d = DeviceStatus { connected: true, percent: 100, charging: false, ..Default::default() };
-
-        // Unplug from 100%: blue -> white, with no green stop on the way.
-        app.ring_charge.insert("k".into(), RingAnim { at: t0, from: RingPower::Full, to: RingPower::Off });
-        assert_eq!(app.ring_color("k", &d, light, base, t0, true), ui::full_color(light));
-        let mid = app.ring_color("k", &d, light, base, half, true);
-        let (r, _, b) = split(mid);
-        assert!(b > 200 && r > 100, "expected a blue-to-white blend, got {mid:?}");
-        assert_ne!(mid, ui::charging_color(light));
-        let (open, _, animating) = app.ring_charge_state("k", false, 100, half);
-        assert!(animating && open > 0.0 && open < 1.0);
-
-        // Reaching 100% while still on power only fades green -> blue; the arc stays open.
-        app.ring_charge.insert("k".into(), RingAnim { at: t0, from: RingPower::Charging, to: RingPower::Full });
-        let (open, _, animating) = app.ring_charge_state("k", true, 100, half);
-        assert!(animating);
-        assert_eq!(open, 1.0);
-        let mid = app.ring_color("k", &d, light, base, half, true);
-        let (_, g, b) = split(mid);
-        assert!(g > 150 && b > 150);
     }
 
     #[test]
@@ -10158,312 +5494,39 @@ mod tests {
         assert_eq!((pos[0], h, hits.len()), ((12, 8, true), 32, 0));
     }
 
-    #[test]
-    fn connection_badges_are_icons_only() {
-        let mark = |via: &str, name: &str, vid: Option<u16>| connection_badge(via, name, vid);
-        assert_eq!(mark("Bluetooth LE", "PRO 2 LIGHTSPEED", Some(0x046D)), Some((GLYPH_BLUETOOTH, false)));
-        assert_eq!(mark("Wi-Fi (2.4 GHz)", "Headset", None), Some((GLYPH_WIFI, false)));
-        assert_eq!(mark("2.4 GHz receiver", "Headset", None), Some((GLYPH_WIFI, false)));
-        assert_eq!(mark("USB cable", "PRO 2 LIGHTSPEED", Some(0x046D)), Some((GLYPH_USB, false)));
-        assert_eq!(mark("HID", "Controller", None), Some((GLYPH_HID, false)));
-        assert_eq!(mark("2.4 GHz receiver", "PRO 2 LIGHTSPEED", Some(0x046D)), Some((GLYPH_WIFI, true)));
-        assert_eq!(mark("2.4 GHz receiver", "My mouse", Some(0x046D)), Some((GLYPH_WIFI, true))); // renamed too
-        assert_eq!(mark("Logitech receiver", "G Pro", None), Some((GLYPH_WIFI, true)));
-        assert_eq!(mark("something else", "Headset", None), None);
-        let icon_font = make_font(10, 400, "Segoe Fluent Icons", "Segoe MDL2 Assets", 0);
-        if !icon_font.0.is_null() {
-            let wifi = mask(&GLYPH_WIFI.to_string(), icon_font, false);
-            let bolt = bolt_mask((wifi.h as f32 * 0.9).round() as i32);
-            let m = overlay_mask(&wifi, &bolt, (wifi.w - bolt.w) / 2, (wifi.h - bolt.h) / 2);
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(icon_font.0));
-            }
-            assert_eq!((m.w, m.h), (wifi.w, wifi.h)); // one icon, no extra line of text
-            assert!(m.a.iter().any(|&a| a >= 200));
-        }
-    }
-
-    #[test]
-    fn ring_gap_opens_with_round_caps() {
-        let icon = Mask { w: 1, h: 1, a: vec![255] };
-        let (_, closed) = ring_masks(&icon, 28, 2.5, 100);
-        let (_, open) = ring_masks_with(&icon, 28, 2.5, 1.0, RING_GAP, 1.0);
-        assert_eq!(open.a.len(), 28 * 28);
-        assert!(closed.a[2 * 28 + 14] > 128); // the top of the ring is there when closed
-        assert_eq!(open.a[2 * 28 + 14], 0); // and gone when open
-        assert!(open.a[14 * 28 + 26] > 128); // the rest stays fully charged
-        assert!(open.a[5 * 28 + 21] > 0); // the end of the arc is rounded into the gap
-    }
-
-    #[test]
-    fn ring_bolt_sits_in_the_top_gap() {
-        let icon = Mask { w: 1, h: 1, a: vec![255] };
-        let (base, open) = ring_masks_with(&icon, 28, 2.5, ring_fill_fraction(0.95, RING_GAP), RING_GAP, 1.0);
-        assert!(base.a.iter().any(|&a| a > 0 && a < 128)); // the unfilled remainder stays faint but visible
-        let bolt = ring_bolt_mask(&icon, 28, 2.5, RING_GAP, 1.0);
-        let (mut x0, mut y0, mut x1, mut y1) = (28i32, 28i32, -1i32, -1i32);
-        for y in 0..28 {
-            for x in 0..28 {
-                if bolt.a[y * 28 + x] > 8 {
-                    (x0, y0, x1, y1) = (x0.min(x as i32), y0.min(y as i32), x1.max(x as i32), y1.max(y as i32));
-                }
-            }
-        }
-        assert!(x1 >= x0 && y1 >= y0);
-        assert!(((x0 + x1 + 1) - 28).abs() <= 1); // centred on the ring's vertical axis
-        assert!(y1 <= 6); // lifted 1 px into the top gap; the thinnest tip is clipped
-        assert!(y1 < 10); // up in the top gap, not over the device icon in the middle
-        assert_eq!(open.a[2 * 28 + 14], 0); // the top arc is gone
-        assert!(open.a[14 * 28 + 25] > 128); // 95% still fills the rest of the ring
-    }
-
-    #[test]
-    fn ring_at_30_percent_has_no_stray_cap_on_the_left() {
-        let icon = Mask { w: 1, h: 1, a: vec![255] };
-        let (_, arc) = ring_masks_with(&icon, 28, 2.5, ring_fill_fraction(0.30, RING_GAP), RING_GAP, 1.0);
-        assert_eq!(arc.a[5 * 28 + 8], 0); // no bright pixels on the unfilled, left side
-        assert!(arc.a[5 * 28 + 21] > 128); // the filled arc starts with a round cap
-        assert!(arc.a[21 * 28 + 24] > 0); // and ends at 30% of the visible ring
-    }
-
-    #[test]
-    fn ring_level_is_spread_over_the_visible_arc() {
-        // With a 20% gap at the top, only 80% of the circle remains. 87% must fill 87% of that,
-        // not 87% of the whole circle (which would cover 96% of what can be seen).
-        let f = ring_fill_fraction(0.87, RING_GAP);
-        assert!((f - (0.1 + 0.87 * 0.8)).abs() < 0.001);
-        assert!((ring_fill_fraction(1.0, RING_GAP) - 0.9).abs() < 0.001);
-        assert!((ring_fill_fraction(0.0, RING_GAP) - 0.1).abs() < 0.001);
-        let icon = Mask { w: 1, h: 1, a: vec![255] };
-        let (_, arc) = ring_masks_with(&icon, 28, 2.5, f, RING_GAP, 1.0);
-        assert!(arc.a[14 * 28 + 25] > 128); // right-hand side is filled
-        assert_eq!(arc.a[6 * 28 + 7], 0); // the left end is not: it reads as 87%, not 100%
-    }
-
-    /// A speaker on the strip at `percent`.
-    fn speaker(percent: i32) -> DeviceStatus {
-        DeviceStatus { key: "test:speaker".into(), name: "Speaker".into(), via: "Bluetooth".into(), kind: DeviceKind::Speaker, percent, ..Default::default() }
-    }
-
-    /// The strip's pieces for one device at 100 % scale.
+    /// The strip's pieces for one entry at 100 % scale.
     fn pieces_of(app: &mut App, d: DeviceStatus) -> Vec<Piece> {
-        let item = Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 };
-        app.pieces(&[item], 1.0, false)
+        let item = Item { dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 };
+        app.pieces(&[item], 1.0)
     }
 
     #[test]
-    fn one_percentage_is_the_lower_bud() {
-        let buds = prayerbar::device::Buds { left: 90, right: 20, ..Default::default() };
-        let d = DeviceStatus { kind: DeviceKind::Earbuds, percent: 55, buds: Some(buds), ..Default::default() };
-        let one = lowest_bud(&d).unwrap();
-        assert_eq!((one.percent, one.buds), (20, None));
-        assert!(lowest_bud(&DeviceStatus { buds: Some(prayerbar::device::Buds { right: -1, ..buds }), ..d.clone() }).is_none());
-        assert!(lowest_bud(&DeviceStatus { kind: DeviceKind::Mouse, ..d }).is_none());
-    }
-
-    #[test]
-    fn earbuds_layouts_are_one_picture_that_fits_the_taskbar() {
-        use settings::BudsStyle;
-        let buds = prayerbar::device::Buds { left: 90, right: 20, left_charging: false, right_charging: false, case: None };
-        let d = DeviceStatus { key: "test:buds".into(), kind: DeviceKind::Earbuds, percent: 20, buds: Some(buds), ..Default::default() };
-        for ring in [false, true] {
-            let mut app = App { ring, ..Default::default() };
-            for (style, _) in &BudsStyle::ALL[1..] {
-                let layers = app.buds_layers(&d, *style, (false, true), [None; 2], rgb(255, 255, 255), 1.0);
-                let p = Piece::block(Some(0), &layers, 255, 0);
-                assert!(p.whole && p.m.w > p.m.h && p.m.h <= 40, "{style:?} ring {ring}: {}x{}", p.m.w, p.m.h);
-                if ring {
-                    assert_eq!((p.m.w, p.m.h), (28 + 3 + 28, 28));
-                }
-            }
-        }
-        let icon = buds_mask(32, true, true);
-        let (l, r) = (half_mask(&icon, false), half_mask(&icon, true));
-        assert!(l.w > 4 && l.w <= 16 && (l.w - r.w).abs() <= 1);
-    }
-
-    #[test]
-    fn level_colours_paint_the_number() {
-        use settings::LevelBand::*;
-        let white = rgb(255, 255, 255);
+    fn an_entry_is_its_icon_and_its_text() {
         let mut app = App::default();
-        // Off (the default): as before.
-        assert_eq!(pieces_of(&mut app, speaker(50))[1].color, white);
-        app.level_colors = true;
-        assert_eq!(pieces_of(&mut app, speaker(50))[1].color, ui::band_color(High, false));
-        assert_eq!(pieces_of(&mut app, speaker(25))[1].color, ui::band_color(Mid, false));
-        assert_eq!(pieces_of(&mut app, speaker(10))[1].color, ui::band_color(Low, false));
-        // The icon keeps its colour.
-        assert_eq!(pieces_of(&mut app, speaker(25))[0].color, white);
-        // On power: the normal colour, and the green bolt.
-        let p = pieces_of(&mut app, DeviceStatus { charging: true, ..speaker(25) });
-        assert_eq!(p[1].color, white);
-        assert_eq!(p.last().unwrap().color, ui::charging_color(false));
-    }
-
-    #[test]
-    fn level_colours_paint_the_ring_arc_only() {
-        let mut app = App { ring: true, level_colors: true, ..Default::default() };
-        let p = pieces_of(&mut app, speaker(25));
-        assert_eq!(p[0].second.as_ref().unwrap().1, ui::band_color(settings::LevelBand::Mid, false));
-        assert_eq!(p[0].color, rgb(255, 255, 255));
-        // On power the arc stays green.
-        let p = pieces_of(&mut app, DeviceStatus { charging: true, ..speaker(25) });
-        assert_eq!(p[0].second.as_ref().unwrap().1, ui::charging_color(false));
-    }
-
-    #[test]
-    fn level_colours_give_each_bud_its_own() {
-        use settings::LevelBand::*;
-        let mut app = App { level_colors: true, ..Default::default() };
-        let buds = prayerbar::device::Buds { left: 50, right: 10, ..Default::default() };
-        let d = DeviceStatus { kind: DeviceKind::Earbuds, buds: Some(buds), ..speaker(10) };
-        let p = pieces_of(&mut app, d);
-        assert_eq!(p[1].color, ui::band_color(High, false));
-        assert_eq!(p[1].second.as_ref().unwrap().1, ui::band_color(Low, false));
-    }
-
-    #[test]
-    fn level_colours_leave_the_sensors_alone() {
-        let mut app = App { level_colors: true, ..Default::default() };
-        let cpu = DeviceStatus { kind: DeviceKind::Cpu, ..speaker(90) };
-        assert_eq!(pieces_of(&mut app, cpu)[1].color, rgb(255, 255, 255));
-    }
-
-    #[test]
-    fn ring_style_marks_an_unknown_level() {
-        let mut app = App { ring: true, ..Default::default() };
-        // On power too: still no bolt, arc or power colour.
-        let on_power = DeviceStatus { charging: true, ..speaker(-1) };
-        for d in [speaker(-1), on_power] {
-            let p = pieces_of(&mut app, d);
-            assert_eq!(p.len(), 2); // the ring and the "?", no bolt
-            assert_eq!((p[0].m.w, p[0].m.h), (28, 28));
-            let top = p[0].m.a[2 * 28 + 14];
-            assert!(top > 0 && top < 128); // a closed, faint ring
-            assert!(p[0].second.is_none()); // with nothing filled
-            assert_eq!(p[0].color, rgb(255, 255, 255));
-            let (_, _, text, _) = app.strip_fonts(1.0);
-            let q = mask("?", text, false);
-            assert!(q.a.iter().any(|&a| a > 0));
-            assert_eq!(p[1].m.a, q.a);
-        }
-        // A coarse level is shown instead of the "?".
-        let p = pieces_of(&mut app, DeviceStatus { level_text: "Low".into(), ..speaker(-1) });
-        let (_, _, text, _) = app.strip_fonts(1.0);
-        assert_eq!(p[1].m.a, mask("Low", text, false).a);
-        // The connection mark follows, as it follows a known level's ring.
-        app.connection_icons = true;
-        let p = pieces_of(&mut app, speaker(-1));
-        assert_eq!(p.len(), 3);
-        assert_eq!((p[2].color, p[2].gap_after), (BADGE_GRAY, 0));
-    }
-
-    #[test]
-    fn ring_style_fills_a_speaker_with_a_level() {
-        let mut app = App { ring: true, ..Default::default() };
-        for percent in [60, 100] {
-            let p = pieces_of(&mut app, speaker(percent));
-            assert_eq!(p.len(), 1);
-            let (arc, _) = p[0].second.as_ref().unwrap();
-            assert!(arc.a[14 * 28 + 25] > 128);
-        }
-    }
-
-    #[test]
-    fn unknown_level_without_ring_style_is_icon_and_question_mark() {
-        let mut app = App::default();
-        let p = pieces_of(&mut app, speaker(-1));
+        let d = entries().remove(0);
+        let p = pieces_of(&mut app, d.clone());
         assert_eq!(p.len(), 2);
-        let (icons, _, text, _) = app.strip_fonts(1.0);
-        assert_eq!(p[0].m.a, device_icon(&speaker(-1), icons, false).a);
-        assert_eq!(p[1].m.a, mask("?", text, false).a);
+        let (icons, text) = app.strip_fonts(1.0);
+        assert_eq!(p[0].m.a, device_icon(&d, icons, false).a);
+        assert_eq!(p[1].m.a, mask("PrayerBar", text, false).a);
     }
 
     #[test]
-    fn quick_reads_watch_mchose_dock_charging_without_polling_every_mouse() {
-        let mut app = App::default();
-        let mut add = |key: &str, kind, hw, asleep| {
-            app.devices.insert(key.into(), Tracked {
-                status: DeviceStatus { key: key.into(), kind, hw, asleep, percent: 72, ..Default::default() },
-                seen: Instant::now(), reported: String::new(),
-            });
-        };
-        add("a7", DeviceKind::Mouse, Some((0x3837, 0x1018)), false);
-        add("other", DeviceKind::Mouse, Some((0x1234, 0x5678)), false);
-        add("same-pid-other-vendor", DeviceKind::Mouse, Some((0x1234, 0x1018)), false);
-        add("headset", DeviceKind::Headset, Some((0x0951, 0x173F)), false);
-        add("sleeping", DeviceKind::Mouse, Some((0x1234, 0x0001)), true);
-        add("bluetooth", DeviceKind::Mouse, None, false);
-        app.offline_hw.insert((0x1234, 0x0002));
-        let expected: HashSet<_> = [(0x3837, 0x1018), (0x0951, 0x173F), (0x1234, 0x0001), (0x1234, 0x0002)].into();
-        assert_eq!(app.quick_hardware(), expected);
-        // Plugging in and unplugging changes the same receiver's status, not its eligibility.
-        app.devices.get_mut("a7").unwrap().status.charging = true;
-        assert_eq!(app.quick_hardware(), expected);
+    fn a_look_keeps_its_switches_in_order() {
+        let look = Look { compact: true, ..Default::default() };
+        assert_eq!(look.switches(), [true, false]);
+        assert_eq!(Look::from_switches(look.switches()), look);
+        let look = Look { background: true, ..Default::default() };
+        assert_eq!(look.switches(), [false, true]);
+        assert_eq!(Look::from_switches(look.switches()), look);
     }
 
     #[test]
-    fn a_quick_read_keeps_the_other_connection_of_a_joined_device() {
-        let receiver = Some((1, 2));
-        let reading = |hw, connected, percent| DeviceStatus { key: "bt".into(), hw, connected, percent, ..Default::default() };
-        let mut app = App { merged: [("usb".to_string(), "bt".to_string())].into(), ..Default::default() };
-        let show = |app: &mut App, s: DeviceStatus| {
-            app.devices.insert("bt".into(), Tracked { status: s, seen: Instant::now(), reported: String::new() });
-        };
-        let quick = |app: &mut App, s: DeviceStatus| {
-            let mut fresh = vec![s];
-            app.keep_other_connections(&mut fresh);
-            fresh.len()
-        };
-        // Shown over Bluetooth: the receiver that is off says nothing about it.
-        show(&mut app, reading(None, true, 50));
-        assert_eq!(quick(&mut app, reading(receiver, false, -1)), 0);
-        assert_eq!(quick(&mut app, reading(receiver, true, -1)), 0);
-        assert_eq!(quick(&mut app, reading(receiver, true, 60)), 1);
-        assert!(!app.pending_change);
-        // Shown through the receiver: it counts, and going off asks for a full read.
-        show(&mut app, reading(receiver, true, 60));
-        assert_eq!(quick(&mut app, reading(receiver, false, -1)), 1);
-        assert!(app.pending_change);
-    }
-
-    #[test]
-    fn a_custom_icon_keeps_its_shape_and_is_dimmed_once() {
-        use prayerbar::custom_icon::Sprite;
-        // One opaque pixel, one clear one.
-        let sprite = Sprite { w: 2, h: 1, px: vec![0xFFFF_0000, 0] };
-        let p = rgba_piece(None, sprite.clone(), rgb(255, 255, 255), 120, 0);
-        assert_eq!(p.m.a, [255, 0]); // the glow follows the image, not its square
-        assert_eq!((p.color, p.alpha), (rgb(255, 255, 255), 120));
-        let icon = Mask { w: 2, h: 1, a: vec![255; 2] };
-        let (base, arc) = ring_masks_with(&icon, 28, 2.5, 1.0, 0.0, 1.0);
-        let px = compose_ring(&base, &arc, &sprite, rgb(255, 255, 255), rgb(0, 255, 0));
-        assert_eq!(px[14 * 28 + 25], 0xFF00_FF00); // the filled ring, fully opaque
-    }
-
-    #[test]
-    fn unknown_level_starts_no_ring_animation() {
-        let mut app = App { ring: true, ..Default::default() };
-        let charging = |percent| DeviceStatus { charging: true, ..speaker(percent) };
-        app.track_ring_power(&charging(-1), Instant::now());
-        assert!(app.ring_charge.is_empty());
-        app.track_ring_power(&charging(50), Instant::now());
-        assert_eq!(app.ring_charge.len(), 1);
-        // The level gets lost while an animation runs: it is dropped.
-        app.track_ring_power(&charging(-1), Instant::now());
-        assert!(app.ring_charge.is_empty());
-    }
-
-    #[test]
-    fn badge_toggle_animates_in_both_directions() {
-        assert_eq!(badge_progress(0.0, true), 0.0);
-        assert_eq!(badge_progress(BADGE_MS, true), 1.0);
-        assert_eq!(badge_progress(0.0, false), 1.0);
-        assert_eq!(badge_progress(BADGE_MS, false), 0.0);
-        assert!((badge_progress(BADGE_MS / 2.0, true) - 0.5).abs() < 0.001);
-        assert!((badge_progress(BADGE_MS / 2.0, false) - 0.5).abs() < 0.001);
-        assert_eq!(badge_progress(BADGE_MS * 2.0, true), 1.0);
+    fn the_placeholder_entry_shows_its_text() {
+        let e = entries();
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].key, "prayer:next");
+        assert_eq!((e[0].percent, e[0].level().as_str()), (-1, "PrayerBar"));
     }
 
     #[test]
@@ -10526,43 +5589,6 @@ mod tests {
         assert_eq!(clear_spot(1417, 179, 4, &items, floor), 1417);
         // The rings (128 px, from 1468) are clear of them as they are.
         assert_eq!(clear_spot(1468, 128, 4, &items, floor), 1468);
-    }
-
-    #[test]
-    fn the_narrower_ring_style_fits_where_the_full_one_does_not() {
-        // Task buttons to 1276: the 158 px left of the weather button are too few for 179 px,
-        // enough for the 128 px rings.
-        assert_eq!(clear_spot(1417, 179, 4, &left_aligned_bar(1276), 1276 + 4), 1417);
-        assert_eq!(clear_spot(1598 - 128 - 2, 128, 4, &left_aligned_bar(1276), 1276 + 4), 1434 - 4 - 128);
-    }
-
-    #[test]
-    fn earbuds_icon_greys_the_bud_that_is_not_reported() {
-        let both = buds_mask(32, true, true);
-        let right_only = buds_mask(32, false, true);
-        let sum = |m: &Mask, left: bool| -> u32 {
-            (0..m.h).flat_map(|y| (0..m.w).map(move |x| (x, y))).filter(|(x, _)| (x * 2 < m.w) == left).map(|(x, y)| m.a[(y * m.w + x) as usize] as u32).sum()
-        };
-        assert!(sum(&both, true) > 1000 && sum(&both, false) > 1000);
-        assert_eq!(sum(&right_only, false), sum(&both, false));
-        assert!(sum(&right_only, true) * 2 < sum(&both, true));
-        if let Some(path) = std::env::var_os("BH_DUMP_BUDS") {
-            // Big preview for a look: both buds over the right one alone.
-            let m = buds_mask(96, true, true);
-            let r = buds_mask(96, false, true);
-            let mut out = format!(
-                "P2
-{} {}
-255
-",
-                m.w,
-                m.h * 2
-            );
-            for a in m.a.iter().chain(r.a.iter()) {
-                out.push_str(&format!("{} ", 255 - a));
-            }
-            std::fs::write(path, out).unwrap();
-        }
     }
 
     #[test]

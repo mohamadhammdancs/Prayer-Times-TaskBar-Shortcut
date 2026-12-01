@@ -1,10 +1,7 @@
-//! Small helpers shared by drivers and the UI (port of the helpers at the end of hid.cpp).
-use std::time::{Duration, Instant};
+//! Small helpers shared by the app and the UI (strings, registry, files).
 
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
 use windows::core::{HSTRING, PCWSTR};
-
-use crate::device::DeviceKind;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -13,80 +10,6 @@ pub fn wide(s: &str) -> Vec<u16> {
 pub fn from_wide(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
-}
-
-pub fn hex4(v: u16) -> String {
-    format!("{v:04X}")
-}
-
-pub fn clamp100(v: i32) -> i32 {
-    v.clamp(0, 100)
-}
-
-/// Linear map lo..hi -> 0..100, clamped.
-pub fn map_to_100(v: i32, lo: i32, hi: i32) -> i32 {
-    if hi <= lo {
-        return clamp100(v);
-    }
-    clamp100((v - lo) * 100 / (hi - lo))
-}
-
-/// Piecewise-linear interpolation through (mv[i], pct[i]); tables sorted by descending voltage.
-pub fn interpolate(mv: i32, mv_table: &[i32], pct_table: &[i32]) -> i32 {
-    if mv >= mv_table[0] {
-        return pct_table[0];
-    }
-    for i in 1..mv_table.len() {
-        if mv >= mv_table[i] {
-            let span = (mv_table[i - 1] - mv_table[i]).max(1);
-            return pct_table[i] + (pct_table[i - 1] - pct_table[i]) * (mv - mv_table[i]) / span;
-        }
-    }
-    *pct_table.last().unwrap()
-}
-
-pub fn guess_kind(name: &str) -> DeviceKind {
-    let n = name.to_lowercase();
-    let has = |s: &str| n.contains(s);
-    if has("mouse") || has("mice") || has("trackball") {
-        return DeviceKind::Mouse;
-    }
-    if has("keyboard") || has("keys") {
-        return DeviceKind::Keyboard;
-    }
-    if has("controller") || has("gamepad") || has("xbox") || has("dualsense") || has("dualshock") || has("joy-con") {
-        return DeviceKind::Gamepad;
-    }
-    // In-ear: two buds (AirPods Max and other over-ear "pods" are headsets).
-    if !has("max") && ["buds", "pods", "wf-", "earphone", "in-ear"].iter().any(|s| has(s)) {
-        return DeviceKind::Earbuds;
-    }
-    if has("speaker") || has("głośnik") {
-        return DeviceKind::Speaker;
-    }
-    if ["head", "buds", "pods", "ear", "wh-", "wf-", "audio", "arctis", "cloud", "void", "virtuoso"].iter().any(|s| has(s)) {
-        return DeviceKind::Headset;
-    }
-    DeviceKind::Other
-}
-
-/// Simple deadline helper replacing the GetTickCount64 loops of the original.
-pub struct Deadline(Instant);
-
-impl Deadline {
-    pub fn in_ms(ms: u64) -> Self {
-        Self(Instant::now() + Duration::from_millis(ms))
-    }
-    pub fn left_ms(&self) -> u32 {
-        self.0.saturating_duration_since(Instant::now()).as_millis() as u32
-    }
-    pub fn passed(&self) -> bool {
-        Instant::now() >= self.0
-    }
-}
-
-pub fn sleep_ms(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms));
 }
 
 /// Diagnostic line in `%TEMP%\bh2.log`, only when PrayerBar runs with the BH_DEBUG environment
@@ -186,13 +109,6 @@ pub fn pcwstr(w: &[u16]) -> PCWSTR {
     PCWSTR(w.as_ptr())
 }
 
-/// `%LOCALAPPDATA%\PrayerBar`: data the program keeps (battery history). Separate from
-/// the program folder, so it survives an update and the uninstaller asks before removing it.
-pub fn data_dir(_edition: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("PrayerBar")
-}
-
 /// Moves `from` over `to` in one step (MoveFileEx, REPLACE_EXISTING | WRITE_THROUGH): `to` is
 /// either the old or the new file, never a mix. Both must be on the same volume.
 pub fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
@@ -205,4 +121,16 @@ pub fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Re
         )
     }
     .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+}
+
+/// `%LOCALAPPDATA%\PrayerBar`: data the program keeps (e.g. the user's own languages). Separate
+/// from the program folder, so it survives an update and the uninstaller asks before removing it.
+pub fn data_dir(_edition: &str) -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("PrayerBar")
+}
+
+/// Seconds since 1970 (UTC).
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }

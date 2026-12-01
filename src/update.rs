@@ -263,7 +263,7 @@ pub fn download(r: &Release) -> Result<Verified, String> {
         return Err(format!("checksum mismatch (expected {expected}, got {actual}) - the setup was not started"));
     }
     // A fresh folder per download (no fixed, guessable path).
-    let dir = std::env::temp_dir().join(format!("PrayerBar-Update-{}-{}", std::process::id(), crate::history::now_secs()));
+    let dir = std::env::temp_dir().join(format!("PrayerBar-Update-{}-{}", std::process::id(), crate::util::now_secs()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(&r.setup_name);
     std::fs::write(&path, &data).map_err(|e| e.to_string())?;

@@ -68,8 +68,6 @@ pub struct State {
     pub start_menu: bool,
     pub autostart: bool,
     pub running: bool,
-    /// The original C++ PrayerBar (reported, never touched).
-    pub original: Option<PathBuf>,
 }
 
 pub fn read_state(ed: &Edition) -> State {
@@ -82,14 +80,7 @@ pub fn read_state(ed: &Edition) -> State {
     let version = installed.then(|| inst::file_version(&exe).or_else(|| key.as_ref().and_then(|k| k.get("Version")))).flatten();
     let autostart = ed.run_value.is_some_and(|v| inst::open(HKCU, inst::RUN_KEY, false).and_then(|k| k.get(v)).is_some());
     let running = installed && !inst::processes_running(&exe).is_empty();
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-    let original = [
-        PathBuf::from(&pf).join(r"PrayerBar\PrayerBar.exe"),
-        PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join(r"Programs\PrayerBar\PrayerBar.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.exists());
-    State { dir, exe, installed, version, desktop: ed.desktop_shortcut().exists(), start_menu: ed.start_menu_shortcut().exists(), autostart, running, original }
+    State { dir, exe, installed, version, desktop: ed.desktop_shortcut().exists(), start_menu: ed.start_menu_shortcut().exists(), autostart, running }
 }
 
 /// What installing this setup's version means for what is installed now.
@@ -345,12 +336,6 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
     progress(0.93, &tr("Setting up autostart"));
     set_autostart(ed, log, &exe, c.autostart, &mut created);
 
-    // A new installation (not an update): the program says once that it is free.
-    if !st.installed
-        && let Some(k) = inst::create(HKCU, ed.settings_key)
-    {
-        k.set_string("FreeNotice", "1");
-    }
     if c.launch || was_running {
         progress(0.97, &tr("Starting PrayerBar"));
         // The updated program says "Update finished: vOLD -> vNEW" once when it starts.
@@ -485,36 +470,9 @@ fn unregister_app(ed: &Edition, log: &Log, dir: &Path, removed: &mut Vec<String>
 /// Install information in the settings key: removed on uninstall even when the settings stay.
 const INSTALL_VALUES: [&str; 4] = ["InstallLocation", "Version", "InstalledOn", "UpdatedFrom"];
 
-fn owns_legacy_installation(ed: &Edition) -> bool {
-    ed.settings_key == inst::TASKBAR.settings_key
-}
 
-/// Leftovers of the pre-release "PrayerBar 2" test builds (taskbar edition only).
-fn remove_legacy(log: &Log, removed: &mut Vec<String>) {
-    if inst::open(HKCU, inst::RUN_KEY, true).is_some_and(|r| r.delete_value("PrayerBar2")) {
-        removed.push(format!("autostart HKCU\\{}\\PrayerBar2", inst::RUN_KEY));
-    }
-    for key in [r"Software\PrayerBar2", r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PrayerBar2"] {
-        if inst::open(HKCU, key, false).is_some() && inst::delete_tree(HKCU, key) {
-            removed.push(format!("registry  HKCU\\{key}"));
-        }
-    }
-    let old_dir = Edition::root_dir().with_file_name("PrayerBar2");
-    for f in ["prayerbar-tray.exe", "uninstall.exe"] {
-        let p = old_dir.join(f);
-        if p.exists() && std::fs::remove_file(&p).is_ok() {
-            removed.push(format!("file      {}", p.display()));
-        }
-    }
-    if old_dir.exists() && std::fs::remove_dir(&old_dir).is_ok() {
-        removed.push(format!("folder    {}", old_dir.display()));
-    }
-    let old_lnk = inst::known_folder(&windows::Win32::UI::Shell::FOLDERID_Programs).join("PrayerBar 2.lnk");
-    if old_lnk.exists() && std::fs::remove_file(&old_lnk).is_ok() {
-        removed.push(format!("shortcut  {}", old_lnk.display()));
-    }
-    log.detail("checked old test-build leftovers");
-}
+
+
 
 /// Uninstalls: stops the program, removes its files, shortcuts, autostart and the Settings > Apps
 /// entry. Settings (warning levels, names, options) and the battery history stay unless `purge`:
@@ -584,10 +542,6 @@ pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Pro
         }
     }
 
-    progress(0.9, &tr("Cleaning up"));
-    if owns_legacy_installation(ed) {
-        remove_legacy(log, &mut removed);
-    }
     progress(1.0, &tr("Done"));
     if errors.is_empty() { Ok(removed) } else { Err(errors.join("\n")) }
 }
@@ -634,12 +588,7 @@ mod tests {
         assert!(!owned_run_command(r"C:\Apps\PrayerBar\backup.exe", exe));
     }
 
-    #[test]
-    fn only_taskbar_owns_the_legacy_installation() {
-        let other = Edition { settings_key: r"Software\PrayerBar\SetupTest", ..inst::TASKBAR };
-        assert!(owns_legacy_installation(&inst::TASKBAR));
-        assert!(!owns_legacy_installation(&other));
-    }
+
 
     #[test]
     fn plans_tell_update_from_downgrade() {
@@ -666,7 +615,6 @@ mod tests {
             start_menu: false,
             autostart: false,
             running: false,
-            original: None,
         };
         let c = default_choices(&fresh, &o);
         assert!(!c.autostart && !c.desktop && !c.launch && c.start_menu);
@@ -731,10 +679,11 @@ mod tests {
         assert!(apps.get("UninstallString").unwrap().contains(SETUP_COPY));
         drop(apps);
         assert!(st.dir.join(SETUP_COPY).exists());
-        // The user's own data appears: a warning level and the history file.
+        // The user's own data appears: a setting and a file in the data folder.
         inst::create(HKCU, &format!(r"{}\Thresholds", ed.settings_key)).unwrap().set_dword("dev", 20);
         let data = prayerbar::util::data_dir(ed.short);
-        prayerbar::history::write_atomic(&data.join("History.bin"), b"BHH2").unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("History.bin"), b"BHH2").unwrap();
         // Reinstall with a new build: replaced in place, still one Settings > Apps entry.
         let payload_b = b"MZ second build".repeat(1000);
         install(&ed, &payload_b, &log, &st, &c, &none).unwrap();

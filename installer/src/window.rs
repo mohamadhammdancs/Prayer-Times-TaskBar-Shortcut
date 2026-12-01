@@ -416,10 +416,6 @@ impl Ui {
             where_ += &format!("  ·  {}", tr("running now (it is restarted)"));
         }
         b.text(&where_, nf, t.dim, rect(p + ip, y + ip + self.px(40.0), w - 2 * p - 2 * ip, self.px(20.0)), DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
-        if let Some(o) = &st.original {
-            let note = trf("The original PrayerBar ({path}) is separate and stays as it is.", &[("path", &o.display().to_string())]);
-            b.text(&note, lf, t.faint, rect(p + ip, y + ip + self.px(60.0), w - 2 * p - 2 * ip, self.px(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
         y += card_h + self.px(20.0);
         // Options.
         let cw = w - 2 * p - self.px(40.0);

@@ -200,7 +200,6 @@ dependencies = [
  "embed-resource",
  "salah",
  "windows",
- "windows-future",
 ]
 
 [[package]]

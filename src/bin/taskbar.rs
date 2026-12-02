@@ -295,7 +295,36 @@ where
         .and_hms_opt(12, 0, 0)
         .and_then(|noon| tz.from_local_datetime(&noon).earliest())
         .map_or(0, |t| t.offset().fix().local_minus_utc() / 60);
-    prayerbar::prayer::day_times(city.lat, city.lon, d, offset_min, method, asr, prayerbar::hijri::is_ramadan(d))
+    // Only Umm al-Qura changes in Ramadan; the calendar lookup is skipped for every other method.
+    let ramadan = method == prayerbar::prayer::CalcMethod::UmmAlQura && prayerbar::hijri::is_ramadan(d);
+    prayerbar::prayer::day_times(city.lat, city.lon, d, offset_min, method, asr, ramadan)
+}
+
+/// The prayer day shown at `now` and the next prayer (slot, time) in it. The prayer day is
+/// yesterday's list until yesterday's Isha has passed (at high latitudes in summer the angle-based
+/// rule puts Isha after local midnight, e.g. Oslo about 00:17 in late June), then today's; the
+/// next prayer is the first time after `now`, past today's Isha tomorrow's Fajr. None where no
+/// times can be given (polar day or night).
+fn prayer_day<Tz: TimeZone>(
+    city: &prayerbar::prefs::SavedCity,
+    method: prayerbar::prayer::CalcMethod,
+    asr: prayerbar::prayer::AsrMethod,
+    now: &DateTime<Tz>,
+) -> Option<(prayerbar::prayer::DayTimes, (prayerbar::prayer::Slot, DateTime<Utc>))>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let tz = now.timezone();
+    let today = now.date_naive();
+    let times = |d: NaiveDate| times_on(city, method, asr, &tz, d);
+    let now_utc = now.with_timezone(&Utc);
+    if let Some(y) = today.pred_opt().and_then(times).filter(|y| y.times[5].1 > now_utc) {
+        let next = prayerbar::prayer::next_slot(now_utc, &y, &y);
+        return Some((y, next));
+    }
+    let (t1, t2) = (times(today)?, today.succ_opt().and_then(times)?);
+    let next = prayerbar::prayer::next_slot(now_utc, &t1, &t2);
+    Some((t1, next))
 }
 
 /// A prayer time as the card shows it (24 h or 12 h clock).
@@ -320,16 +349,30 @@ where
 fn prayer_balloons(last_check: &mut Option<DateTime<Utc>>, now: DateTime<Local>) -> Vec<(String, String)> {
     let now_utc = now.with_timezone(&Utc);
     let Some(prev) = last_check.replace(now_utc) else { return Vec::new() };
-    let p = prayerbar::prefs::load(SETTINGS_KEY);
+    balloons_between(&prayerbar::prefs::load(SETTINGS_KEY), prev, now)
+}
+
+/// The balloons for the prayers whose time lies in `(prev, now]` (see `notify::due`), from
+/// yesterday's and today's lists: yesterday's Isha can fall after local midnight.
+fn balloons_between<Tz: TimeZone>(p: &PrayerPrefs, prev: DateTime<Utc>, now: DateTime<Tz>) -> Vec<(String, String)>
+where
+    Tz::Offset: std::fmt::Display,
+{
     let (Some(city), Some((method, asr))) = (p.city.as_ref(), p.effective()) else { return Vec::new() };
     let tz = now.timezone();
-    let Some(today) = times_on(city, method, asr, &tz, now.date_naive()) else { return Vec::new() };
-    prayerbar::notify::due(prev, now_utc, &today, p.notify)
+    let now_utc = now.with_timezone(&Utc);
+    let today = now.date_naive();
+    [today.pred_opt(), Some(today)]
         .into_iter()
-        .filter_map(|slot| {
-            let at = today.times.iter().find(|(s, _)| *s == slot)?.1;
-            Some(prayerbar::notify::message(p.language, slot, &clock_text(at, &tz, p.clock24, p.language)))
+        .flatten()
+        .filter_map(|d| times_on(city, method, asr, &tz, d))
+        .flat_map(|day| {
+            prayerbar::notify::due(prev, now_utc, &day, p.notify)
+                .into_iter()
+                .filter_map(|slot| day.times.iter().find(|(s, _)| *s == slot).map(|(_, at)| (slot, *at)))
+                .collect::<Vec<_>>()
         })
+        .map(|(slot, at)| prayerbar::notify::message(p.language, slot, &clock_text(at, &tz, p.clock24, p.language)))
         .collect()
 }
 
@@ -338,14 +381,14 @@ fn prayer_entry(p: &PrayerPrefs, now: DateTime<Local>) -> DeviceStatus {
 }
 
 /// The prayer entry at `now` in `now`'s time zone: the city, the countdown to the next prayer
-/// ("Asr 1h 12m"), today's six times as card rows ("<1|0>\t<en>\t<time>\t<ar>", 1 = the next
-/// prayer) and the method as the card's footer, in the prefs' language. Without a city it asks
-/// for one; where no times can be given (polar day or night) it says so.
+/// ("Asr 1h 12m"), the prayer day's six times (see `prayer_day`) as card rows
+/// ("<1|0>\t<en>\t<time>\t<ar>", 1 = the next prayer) and the method as the card's footer, in the
+/// prefs' language. Without a city it asks for one; where no times can be given (polar day or
+/// night) it says so.
 fn prayer_entry_at<Tz: TimeZone>(p: &PrayerPrefs, now: DateTime<Tz>) -> DeviceStatus
 where
     Tz::Offset: std::fmt::Display,
 {
-    use prayerbar::prayer::next_slot;
     let lang = p.language;
     let mut e = DeviceStatus { key: "prayer:next".into(), name: "PrayerBar".into(), percent: -1, ..Default::default() };
     let (Some(city), Some((method, asr))) = (p.city.as_ref(), p.effective()) else {
@@ -355,17 +398,14 @@ where
     e.name = city.name.clone();
     e.via = lang.trf("{method} method · Asr {asr}", &[("method", &lang.tr(method.label())), ("asr", &lang.tr(asr.label()))]);
     let tz = now.timezone();
-    let today = now.date_naive();
-    let times = |d: NaiveDate| times_on(city, method, asr, &tz, d);
-    let (Some(t1), Some(t2)) = (times(today), today.succ_opt().and_then(times)) else {
+    let Some((day, (slot, at))) = prayer_day(city, method, asr, &now) else {
         e.level_text = lang.tr("No times");
         return e;
     };
     let now_utc = now.with_timezone(&Utc);
-    let (slot, at) = next_slot(now_utc, &t1, &t2);
     let minutes = ((at - now_utc).num_seconds() + 59) / 60;
     e.level_text = lang.countdown(slot, minutes);
-    e.detail = t1
+    e.detail = day
         .times
         .iter()
         .map(|(s, t)| {
@@ -5024,6 +5064,37 @@ mod tests {
         assert!(!crowded_notice(&mut said, true), "said once per start");
         assert_eq!(tr(CROWDED_TITLE), "Not enough room on the taskbar");
         assert!(!Lang::Ar.tr(CROWDED_TEXT).is_empty() && Lang::Ar.tr(CROWDED_TEXT) != CROWDED_TEXT);
+    }
+
+    #[test]
+    fn isha_after_midnight_stays_on_the_day_before() {
+        // Oslo in late June: the angle-based high-latitude rule puts the 20 June Isha after local
+        // midnight. At 00:05 on 21 June it is still the next prayer, on 20 June's card.
+        let p = PrayerPrefs {
+            city: Some(prayerbar::prefs::SavedCity { name: "Oslo".into(), country: "NO".into(), lat: 59.9127, lon: 10.7461 }),
+            ..amman()
+        };
+        let cest = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let now = cest.with_ymd_and_hms(2026, 6, 21, 0, 5, 0).unwrap();
+        let (day, (slot, isha)) = prayer_day(p.city.as_ref().unwrap(), p.effective().unwrap().0, p.effective().unwrap().1, &now).unwrap();
+        assert_eq!(day.date, NaiveDate::from_ymd_opt(2026, 6, 20).unwrap());
+        assert_eq!(slot, prayerbar::prayer::Slot::Isha);
+        assert_eq!(isha.with_timezone(&cest).date_naive(), NaiveDate::from_ymd_opt(2026, 6, 21).unwrap(), "Isha {isha}");
+        let e = prayer_entry_at(&p, now);
+        assert!(e.level_text.starts_with("Isha "), "{}", e.level_text);
+        let flags: Vec<&str> = e.detail.lines().map(|l| l.split(TAB).next().unwrap()).collect();
+        assert_eq!(flags, ["0", "0", "0", "0", "0", "1"]);
+        // Crossing it fires its balloon (once).
+        let before = isha - chrono::Duration::seconds(30);
+        let after = (isha + chrono::Duration::seconds(30)).with_timezone(&cest);
+        let b = balloons_between(&p, before, after);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert!(b[0].0.starts_with("Isha"), "{:?}", b[0]);
+        assert!(balloons_between(&p, after.with_timezone(&Utc), after + chrono::Duration::seconds(30)).is_empty());
+        // Once it has passed, the card is 21 June's and the next prayer is its Fajr.
+        let (day, (slot, _)) = prayer_day(p.city.as_ref().unwrap(), p.effective().unwrap().0, p.effective().unwrap().1, &after).unwrap();
+        assert_eq!(day.date, NaiveDate::from_ymd_opt(2026, 6, 21).unwrap());
+        assert_eq!(slot, prayerbar::prayer::Slot::Fajr);
     }
 
     #[test]

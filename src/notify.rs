@@ -70,6 +70,18 @@ mod tests {
     }
 
     #[test]
+    fn window_boundaries() {
+        let asr = at(15, 13, 0);
+        // A time equal to the previous check was already handled: excluded.
+        assert!(due(asr, at(15, 13, 30), &day(), ALL_ON).is_empty());
+        // A time equal to now: included.
+        assert_eq!(due(at(15, 12, 30), asr, &day(), ALL_ON), vec![Slot::Asr]);
+        // Exactly 2 minutes old: included; 2 minutes and 1 second: excluded.
+        assert_eq!(due(at(15, 12, 0), at(15, 15, 0), &day(), ALL_ON), vec![Slot::Asr]);
+        assert!(due(at(15, 12, 0), at(15, 15, 1), &day(), ALL_ON).is_empty());
+    }
+
+    #[test]
     fn sunrise_off_by_default() {
         let n = DEFAULT_NOTIFY;
         assert!(due(at(7, 19, 50), at(7, 20, 10), &day(), n).is_empty());

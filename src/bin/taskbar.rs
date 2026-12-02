@@ -18,6 +18,8 @@ use prayerbar::cardfx::{BlurScratch, CardBg, CardContent, Layer, compose_card};
 use prayerbar::i18n::{n_, tr, trf};
 use prayerbar::ui::{self, rgb, split};
 use prayerbar::DeviceStatus;
+use prayerbar::prefs::PrayerPrefs;
+use chrono::{DateTime, Local, NaiveDate, Offset, TimeZone, Utc};
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -225,69 +227,17 @@ const NO_ROOM_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 const ROOM_SAID_TICKS: u32 = 30;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const ID_EXIT: usize = 1;
+const ID_SETTINGS: usize = 2;
+const ID_ABOUT: usize = 3;
 const ID_CHECK_UPDATES: usize = 4;
-const ID_AUTOSTART: usize = 6;
-const ID_AUTO_UPDATE: usize = 7;
-const ID_BACKGROUND: usize = 8;
-const ID_SILENT_UPDATE: usize = 9;
-const ID_ICONS_MODE: usize = 10;
-const ID_VERSIONS: usize = 11;
-const ID_COMPACT: usize = 13;
-/// "Show widget on": all monitors, main monitor only, or ID_MONITOR_FIRST + i for one other monitor.
-const ID_MONITOR_ALL: usize = 40;
-const ID_MONITOR_MAIN: usize = 41;
-const ID_MONITOR_FIRST: usize = 42;
-const ID_MONITOR_GONE: usize = 73;
-/// "Position on the taskbar": ID_POSITION_FIRST + i for POSITION_OFFSETS[i].
-const ID_POSITION_FIRST: usize = 80;
-const ID_POSITION_CUSTOM: usize = 95;
-/// 10 px further left / right (any value, not only the listed ones).
-const ID_POSITION_LEFT: usize = 96;
-const ID_POSITION_RIGHT: usize = 97;
-/// "Widget position": next to the clock (right) or next to the taskbar icons (left).
-const ID_SIDE_RIGHT: usize = 98;
-const ID_SIDE_LEFT: usize = 99;
-/// "Widget position: next to the icons": right after the task buttons, wherever they are.
-const ID_SIDE_ICONS: usize = 118;
-/// "Widget position: Before the icons" (centred taskbar icons only).
-const ID_SIDE_BEFORE: usize = 119;
-/// "Position on the taskbar: Change position": the widget follows the mouse until a click.
-const ID_POSITION_MOVE: usize = 211;
-/// "Mirror other widgets": every taskbar's widget alike, or each with its own place and order.
-const ID_MIRRORING: usize = 212;
-
 /// Widget positions (registry WidgetLeft): next to the clock, at the left end, right after the
-/// taskbar icons, right before them (centred icons), or where it was put with the mouse.
+/// taskbar icons, right before them (centred taskbar icons), or where it was put with the mouse.
 const SIDE_RIGHT: u32 = 0;
 const SIDE_LEFT: u32 = 1;
 const SIDE_ICONS: u32 = 2;
 const SIDE_BEFORE: u32 = 3;
 const SIDE_FREE: u32 = 4;
-/// "Help": the GitHub page and ID_HELP_RELEASE_FIRST + i for the latest releases.
-const ID_HELP_GITHUB: usize = 200;
-const ID_HELP_RELEASE_FIRST: usize = 201;
 const HELP_RELEASES: usize = 5;
-/// "Grey hover card": the card keeps its own grey instead of taking the taskbar's colour (#850).
-const ID_GREY_CARD: usize = 217;
-const POSITION_MAX: u32 = 1000;
-const POSITION_OFFSETS: [u32; 11] = [0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200];
-/// "Height on the taskbar": ID_HEIGHT_FIRST + i for HEIGHT_OFFSETS[i] (px, + = down).
-const ID_HEIGHT_FIRST: usize = 100;
-const ID_HEIGHT_CUSTOM: usize = 115;
-const ID_HEIGHT_UP: usize = 116;
-const ID_HEIGHT_DOWN: usize = 117;
-const HEIGHT_MAX: i32 = 40;
-const HEIGHT_OFFSETS: [i32; 7] = [-15, -10, -5, 0, 5, 10, 15];
-/// "Language": Windows' language, create a new one, open the folder, or ID_LANG_FIRST + i.
-const ID_LANG_AUTO: usize = 120;
-const ID_LANG_NEW: usize = 121;
-const ID_LANG_FOLDER: usize = 122;
-const ID_LANG_FIRST: usize = 130;
-const ID_LANG_LAST: usize = 199;
-const _: () = assert!(
-    ID_POSITION_RIGHT < ID_HEIGHT_FIRST && ID_HEIGHT_DOWN < ID_LANG_AUTO && ID_HEIGHT_CUSTOM < ID_LANG_AUTO && ID_LANG_LAST < ID_HELP_GITHUB,
-    "menu ids overlap"
-);
 
 pub const MAIN_CLASS: windows::core::PCWSTR = w!("PrayerBar.Main");
 const STRIP_CLASS: windows::core::PCWSTR = w!("PrayerBar.Strip");
@@ -322,9 +272,59 @@ mod prof {
     }
 }
 
-/// The entries the strip shows. For now one placeholder entry.
+/// The entries the strip shows: the next prayer.
 fn entries() -> Vec<DeviceStatus> {
-    vec![DeviceStatus { key: "prayer:next".into(), name: "PrayerBar".into(), level_text: "PrayerBar".into(), percent: -1, ..Default::default() }]
+    vec![prayer_entry(&prayerbar::prefs::load(SETTINGS_KEY), chrono::Local::now())]
+}
+
+fn prayer_entry(p: &PrayerPrefs, now: DateTime<Local>) -> DeviceStatus {
+    prayer_entry_at(p, now)
+}
+
+/// The prayer entry at `now` in `now`'s time zone: the city, the countdown to the next prayer
+/// ("Asr 1h 12m"), today's six times as card rows ("<1|0>\t<en>\t<time>\t<ar>", 1 = the next
+/// prayer) and the method as the card's footer. Without a city it asks for one; where no times
+/// can be given (polar day or night) it says so.
+fn prayer_entry_at<Tz: TimeZone>(p: &PrayerPrefs, now: DateTime<Tz>) -> DeviceStatus
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use prayerbar::prayer::{countdown_text, day_times, next_slot};
+    let mut e = DeviceStatus { key: "prayer:next".into(), name: "PrayerBar".into(), percent: -1, ..Default::default() };
+    let (Some(city), Some((method, asr))) = (p.city.as_ref(), p.effective()) else {
+        e.level_text = "Set city".into();
+        return e;
+    };
+    e.name = city.name.clone();
+    e.via = format!("{} method · Asr {}", method.label(), asr.label());
+    let tz = now.timezone();
+    let today = now.date_naive();
+    // The UTC offset of a local day (taken at its noon, so DST changes at night do not matter).
+    let offset_min = |d: NaiveDate| {
+        d.and_hms_opt(12, 0, 0)
+            .and_then(|noon| tz.from_local_datetime(&noon).earliest())
+            .map_or(0, |t| t.offset().fix().local_minus_utc() / 60)
+    };
+    let times = |d: NaiveDate| day_times(city.lat, city.lon, d, offset_min(d), method, asr, prayerbar::hijri::is_ramadan(d));
+    let (Some(t1), Some(t2)) = (times(today), today.succ_opt().and_then(times)) else {
+        e.level_text = "No times".into();
+        return e;
+    };
+    let now_utc = now.with_timezone(&Utc);
+    let (slot, at) = next_slot(now_utc, &t1, &t2);
+    let minutes = ((at - now_utc).num_seconds() + 59) / 60;
+    e.level_text = countdown_text(slot, minutes);
+    let fmt = if p.clock24 { "%H:%M" } else { "%-I:%M %p" };
+    e.detail = t1
+        .times
+        .iter()
+        .map(|(s, t)| {
+            let next = *s == slot && *t == at;
+            format!("{}\t{}\t{}\t{}", if next { "1" } else { "0" }, s.en(), t.with_timezone(&tz).format(fmt), s.ar())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    e
 }
 
 /// A notification-area icon to show: entry key, text in the icon, colour, level, tooltip.
@@ -541,15 +541,6 @@ impl Look {
 fn load_look(key: &str, base: &Look) -> Look {
     let main = base.switches();
     Look::from_switches(std::array::from_fn(|i| prayerbar::util::reg_get_dword(key, LOOK_VALUES[i]).map_or(main[i], |v| v != 0)))
-}
-
-/// Saves a widget's own look.
-fn save_look(key: &str, look: &Look) {
-    if let Some(k) = prayerbar::install::create(prayerbar::install::HKCU, key) {
-        for (name, on) in LOOK_VALUES.iter().zip(look.switches()) {
-            k.set_dword(name, on as u32);
-        }
-    }
 }
 
 /// Registry key of the widget on the monitor of taskbar `bar` (its own layout).
@@ -1006,8 +997,12 @@ fn blur_mask(m: &Mask, r: i32, horizontal: bool) -> Mask {
     Mask { w, h, a: a.into_iter().map(|v| v.min(255) as u8).collect() }
 }
 
-/// The entry's icon: its kind's glyph.
+/// The entry's icon: a crescent moon (Segoe Fluent/MDL2 U+E708) for prayer entries, else its
+/// kind's glyph.
 fn device_icon(d: &DeviceStatus, font: HFONT, light: bool) -> Mask {
+    if d.key.starts_with("prayer:") {
+        return mask("\u{E708}", font, light);
+    }
     mask(&d.kind.glyph().to_string(), font, light)
 }
 
@@ -1083,14 +1078,39 @@ impl App {
         if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
 
-    /// Reads the entries again and draws the strip (at start and on TIMER_POLL).
+    /// Opens the settings window (left click on the entry, or "Settings…" in the menu). The
+    /// settings window comes with Task 6; until then this does nothing. Saving settings there
+    /// must call `refresh()`.
+    fn open_settings(&mut self) {}
+
+    /// Reads the entries again and draws the strip (at start, on TIMER_POLL, after resume, a
+    /// clock change and saved settings). The cached cards are dropped only when an entry
+    /// changed (their signatures would no longer match anyway).
     fn refresh(&mut self) {
-        self.devices = entries();
-        self.card_cache.clear();
+        let fresh = entries();
+        let same = fresh.len() == self.devices.len()
+            && fresh.iter().zip(&self.devices).all(|(a, b)| {
+                (&a.key, &a.name, a.percent, &a.level_text, &a.detail, &a.via) == (&b.key, &b.name, b.percent, &b.level_text, &b.detail, &b.via)
+            });
+        if !same {
+            self.card_cache.clear();
+        }
+        self.devices = fresh;
         if self.fallback {
             self.sync_tray();
         } else {
             self.paint();
+            // An open card shows the new text at once (the countdown ticks while it is open).
+            if !same && self.card_anim.visible && self.card_anim.showing && !self.tip_on.0.is_null() {
+                let (on, mut pt, mut rc) = (self.tip_on, POINT::default(), RECT::default());
+                unsafe {
+                    if GetCursorPos(&mut pt).is_ok() && GetWindowRect(on, &mut rc).is_ok() && PtInRect(&rc, pt).as_bool() {
+                        let _ = ScreenToClient(on, &mut pt);
+                        self.tip_for = None;
+                        self.hover(on, pt.x, pt.y);
+                    }
+                }
+            }
         }
     }
 
@@ -1460,79 +1480,6 @@ impl App {
         Look::from_switches([self.compact, self.background])
     }
 
-    /// Whether the widgets of `bar` keep settings of their own.
-    fn own_bar(&self, bar: HWND) -> bool {
-        !self.mirroring && bar != self.taskbar
-    }
-
-    /// The device widget (a copy) on the taskbar `bar` of another monitor.
-    fn widget_strip(&self, bar: HWND) -> Option<HWND> {
-        self.mirrors.iter().chain(self.parked.iter()).find(|m| m.0 == bar).map(|m| m.1)
-    }
-
-    /// The look of the widgets on the taskbar `bar`.
-    fn look_for_bar(&self, bar: HWND) -> Look {
-        match self.widget_strip(bar) {
-            Some(w) if self.own_bar(bar) => self.layout_of(w).look,
-            _ => self.main_look(),
-        }
-    }
-
-    /// Changes the look of the widget the menu was opened on (every widget's while they mirror
-    /// the main one).
-    fn set_look(&mut self, strip: HWND, f: impl FnOnce(&mut Look)) {
-        let bar = self.bar_of(strip);
-        match self.widget_strip(bar) {
-            Some(w) if self.own_bar(bar) => {
-                let mut lay = self.layout_of(w);
-                f(&mut lay.look);
-                save_layout(&widget_key(bar), &lay);
-                save_look(&widget_key(bar), &lay.look);
-                if let Some(v) = self.view_mut(w) {
-                    v.lay = Some(lay);
-                }
-            }
-            _ => {
-                // The other widgets keep what they show: written down before the main one changes.
-                if !self.mirroring {
-                    let copies: Vec<(HWND, HWND)> = self.mirrors.iter().chain(self.parked.iter()).copied().collect();
-                    for (bar, w) in copies {
-                        let lay = self.layout_of(w);
-                        save_layout(&widget_key(bar), &lay);
-                        save_look(&widget_key(bar), &lay.look);
-                        if let Some(v) = self.view_mut(w) {
-                            v.lay = Some(lay);
-                        }
-                    }
-                }
-                let mut look = self.main_look();
-                f(&mut look);
-                for (name, (on, was)) in LOOK_VALUES.iter().zip(look.switches().into_iter().zip(self.main_look().switches())) {
-                    if on != was {
-                        save_dword(name, on as u32);
-                    }
-                }
-                [self.compact, self.background] = look.switches();
-            }
-        }
-        self.card_cache.clear();
-        self.last_place = Default::default();
-        self.paint();
-        self.tick();
-    }
-
-    /// A new look pops in on every widget it changed (the menu was opened on `strip`): all of
-    /// them while they mirror the main one, else those of its taskbar.
-    fn pop_changed(&mut self, strip: HWND) {
-        let bar = self.bar_of(strip);
-        let widgets: Vec<(HWND, HWND)> = std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().copied()).collect();
-        for (b, w) in widgets {
-            if (self.mirroring || b == bar) && !w.0.is_null() && unsafe { IsWindowVisible(w).as_bool() } {
-                self.start_pop(w, false);
-            }
-        }
-    }
-
     /// `strip` is a copy with its own place and order ("Mirror other widgets" off).
     fn own_layout(&self, strip: HWND) -> bool {
         !self.mirroring && strip != self.strip && self.mirrors.iter().chain(self.parked.iter()).any(|m| m.1 == strip)
@@ -1603,28 +1550,6 @@ impl App {
         self.paint();
         self.place();
         self.sync_mirrors();
-    }
-
-    /// "Change position": the widget in `strip` follows the mouse along its taskbar until a click.
-    fn begin_move(&mut self, strip: HWND) {
-        let strip = if self.view(strip).is_some() { strip } else { self.strip };
-        if strip.0.is_null() || self.strip_vertical(strip) {
-            return;
-        }
-        let before = self.layout_of(strip);
-        let (mut rc, mut pt) = (RECT::default(), POINT::default());
-        unsafe {
-            let _ = GetWindowRect(strip, &mut rc);
-            let _ = GetCursorPos(&mut pt);
-        }
-        // Held where the mouse is on it, or by its middle (the menu was elsewhere).
-        let grab = if pt.x >= rc.left && pt.x < rc.right { pt.x - rc.left } else { (rc.right - rc.left) / 2 };
-        self.moving = Some((strip, grab, before));
-        self.hide_tip();
-        unsafe {
-            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(strip);
-        }
-        self.move_step();
     }
 
     /// While moving: the widget's left edge follows the mouse (within its taskbar).
@@ -2908,7 +2833,7 @@ impl App {
 
     /// What the card of `d` shows: when this changes, the card is drawn again.
     fn card_signature(&self, d: &DeviceStatus) -> u64 {
-        let text = format!("{}|{}|{}|{}|{}|{}|{}|{}", d.key, d.name, d.percent, d.level_text, d.detail, self.light, self.grey_card, self.scale().to_bits());
+        let text = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}", d.key, d.name, d.percent, d.level_text, d.detail, d.via, self.light, self.grey_card, self.scale().to_bits());
         prayerbar::util::fnv1a(&text) as u64
     }
 
@@ -2929,9 +2854,10 @@ impl App {
         c
     }
 
-    /// Draws the content of the card for one entry (icon and name, its text large, the detail
-    /// line) on a transparent canvas; the rounded background is drawn per frame, so it can glide
-    /// and stretch from one entry's card to the next.
+    /// Draws the content of the card for one entry on a transparent canvas: the city, the
+    /// countdown large in the accent colour, one row per prayer (the next one in the accent
+    /// colour, its Arabic name on the right) and the method as the footer. The rounded
+    /// background is drawn per frame, so it can glide and stretch from one card to the next.
     fn render_card(&mut self, d: &DeviceStatus) -> (i32, i32, Vec<u32>) {
         self.ensure_fonts();
         let s = self.scale();
@@ -2939,24 +2865,36 @@ impl App {
         let light = self.light;
         let fg = if light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
         let dim = if light { rgb(96, 96, 96) } else { rgb(170, 170, 170) };
+        let accent = if light { rgb(16, 124, 16) } else { rgb(108, 203, 95) };
         let Some(f) = self.fonts.as_ref() else { return (1, 1, vec![0]) };
-        let (icon_f, name_f, big_f, small_f) = (f.card_icon, f.card_name, f.card_big, f.card_small);
+        let (name_f, big_f, small_f) = (f.card_name, f.card_big, f.card_small);
         let (w, pad) = (px(300.0), px(16.0));
-        let tall = px(200.0);
+        let tall = px(340.0);
         let mut cv = Canvas { w, h: tall, px: vec![0; (w * tall) as usize] };
         let mut y = pad;
-        cv.draw(&device_icon(d, icon_f, light), pad, y + px(2.0), fg, 255);
-        cv.draw(&mask(&d.name, name_f, light), pad + px(26.0), y, fg, 255);
-        y += px(34.0);
-        let big = mask(&d.level(), big_f, light);
-        cv.draw(&big, pad, y, fg, 255);
-        y += big.h + px(6.0);
-        if !d.detail.is_empty() {
-            let m = mask(&d.detail, small_f, light);
-            cv.draw(&m, pad, y, dim, 255);
-            y += m.h + px(4.0);
+        cv.draw(&mask(&d.name, name_f, light), pad, y, fg, 255);
+        y += px(30.0);
+        cv.draw(&mask(&d.level(), big_f, light), pad, y, accent, 255);
+        y += px(46.0);
+        for line in d.detail.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 4 {
+                continue;
+            }
+            let next = f[0] == "1";
+            let c = if next { accent } else { fg };
+            cv.draw(&mask(f[1], small_f, light), pad, y, c, 255);
+            cv.draw(&mask(f[2], small_f, light), pad + px(110.0), y, c, 255);
+            let ar = mask(f[3], small_f, light);
+            cv.draw(&ar, w - pad - ar.w, y, if next { accent } else { dim }, 255);
+            y += px(22.0);
         }
-        let h = (y + pad).min(tall);
+        if !d.via.is_empty() {
+            y += px(8.0);
+            cv.draw(&mask(&d.via, small_f, light), pad, y, dim, 255);
+            y += px(14.0);
+        }
+        let h = (y + px(16.0)).min(tall);
         cv.px.truncate((w * h) as usize);
         (w, h, cv.px)
     }
@@ -3561,18 +3499,6 @@ fn on_update_downloaded(main: HWND, result: Result<prayerbar::update::Verified, 
     }
 }
 
-/// "Install another version...": the setup kept next to the program opens on its version list
-/// (any release, also an older one; verified like an update).
-/// Opens a GitHub page in the default browser.
-fn open_url(url: &str) {
-    if !url.starts_with("https://github.com/") {
-        return;
-    }
-    unsafe {
-        let _ = windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url), None, None, SW_SHOWNORMAL);
-    }
-}
-
 /// The Help menu's list of releases in the settings: "version page" per line, newest first.
 const RELEASES_VALUE: &str = "RecentReleases";
 
@@ -3616,28 +3542,6 @@ fn recent_releases() -> Vec<(String, String)> {
     list
 }
 
-fn open_version_list(main: HWND) {
-    let setup = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("PrayerBar-Setup.exe")));
-    match setup {
-        Some(s) if s.exists() => {
-            let _ = std::process::Command::new(s).arg("/versions").spawn();
-        }
-        _ => {
-            message(
-                main,
-                &format!(
-                    "The setup is not next to this program (it is kept there by an installation).
-
-All versions are on GitHub:
-https://github.com/{}/releases",
-                    prayerbar::update::REPO
-                ),
-                MB_OK | MB_ICONINFORMATION,
-            );
-        }
-    }
-}
-
 fn trim_memory() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
@@ -3677,21 +3581,6 @@ fn language_choice() -> String {
     prayerbar::util::reg_get_string(SETTINGS_KEY, "Language").unwrap_or_default()
 }
 
-/// Switches the language ("" = Windows' language), saves the choice and redraws.
-fn set_language(code: &str) {
-    if code.is_empty() {
-        prayerbar::util::reg_delete_value(SETTINGS_KEY, "Language");
-    } else {
-        prayerbar::util::reg_set_string(SETTINGS_KEY, "Language", code);
-    }
-    prayerbar::i18n::set_language(code);
-    with_app(|a| {
-        a.hide_tip();
-        a.card_cache.clear();
-        a.paint();
-    });
-}
-
 /// Check for updates when PrayerBar starts (default off).
 fn auto_update() -> bool {
     prayerbar::util::reg_get_dword(SETTINGS_KEY, "AutoCheckUpdates").unwrap_or(0) != 0
@@ -3700,10 +3589,6 @@ fn auto_update() -> bool {
 /// With the automatic check: install a new version in the background without asking (default off).
 fn silent_install() -> bool {
     prayerbar::util::reg_get_dword(SETTINGS_KEY, "SilentUpdates").unwrap_or(0) != 0
-}
-
-fn autostart_name() -> &'static str {
-    prayerbar::install::TASKBAR.run_value.unwrap_or("PrayerBar")
 }
 
 fn save_dword(name: &str, value: u32) {
@@ -4105,257 +3990,14 @@ unsafe fn show_menu(from: Option<HWND>) {
         let mut icons = ui::MenuIcons::new(main, dark);
         if let Ok(menu) = CreatePopupMenu() {
             ui::MenuIcons::check_or_icon(menu);
-            let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-            // Look of the widget: plate behind it, position, and which monitors show it.
-            let (choice, icons_mode, vertical_bar, look) =
-                with_app(|a| (a.choice.clone(), a.icons_mode, a.vertical, a.look_for_bar(a.bar_of(a.menu_on)))).unwrap_or_default();
-            let (background, compact) = (look.background, look.compact);
-            // The settings of the widget the menu was opened on (its own with "Mirror other widgets" off).
-            let (target, lay, mirroring) = with_app(|a| (a.menu_on, a.layout_of(a.menu_on), a.mirroring)).unwrap_or_default();
-            let (offset, offset_y, align_left) = (lay.offset, lay.offset_y, lay.side != SIDE_RIGHT);
-            let others: Vec<(String, String)> =
-                secondary_taskbars().into_iter().take(ID_MONITOR_GONE - ID_MONITOR_FIRST).map(|b| (monitor_id(b), monitor_label(b))).collect();
-            let languages = prayerbar::i18n::available();
-            // Widget: how and where the strip looks (#520).
-            if let Ok(widget) = CreatePopupMenu() {
-                ui::MenuIcons::check_or_icon(widget);
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(icons_mode),
-                    ID_ICONS_MODE,
-                    &windows::core::HSTRING::from(tr("Show as notification-area icons (Windows arranges them)")),
-                );
-                icons.set(widget, ID_ICONS_MODE as u32, false, ui::glyph::TRAY);
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(background),
-                    ID_BACKGROUND,
-                    &windows::core::HSTRING::from(tr("Background behind taskbar text (for translucent taskbars)")),
-                );
-                icons.set(widget, ID_BACKGROUND as u32, false, ui::glyph::PICTURE);
-                let grey_card = prayerbar::util::reg_get_dword(SETTINGS_KEY, "GreyCard").unwrap_or(0) != 0;
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(grey_card),
-                    ID_GREY_CARD,
-                    &windows::core::HSTRING::from(tr("Grey hover card (instead of the taskbar's colour)")),
-                );
-                icons.set(widget, ID_GREY_CARD as u32, false, ui::glyph::PICTURE);
-                // Widget position: next to the clock or next to the taskbar icons (horizontal taskbars).
-                if let Ok(sub) = CreatePopupMenu() {
-                    let _ = AppendMenuW(sub, MF_STRING, ID_SIDE_RIGHT, &windows::core::HSTRING::from(tr("Right")));
-                    let left_ok = if vertical_bar { MF_GRAYED } else { MF_ENABLED };
-                    let _ = AppendMenuW(sub, MF_STRING | left_ok, ID_SIDE_ICONS, &windows::core::HSTRING::from(tr("Next to the icons")));
-                    let _ = AppendMenuW(sub, MF_STRING | left_ok, ID_SIDE_LEFT, &windows::core::HSTRING::from(tr("Left")));
-                    // Right before the taskbar icons: only when they are centred.
-                    let before_ok = if vertical_bar || !taskbar_centred() { MF_GRAYED } else { MF_ENABLED };
-                    let _ = AppendMenuW(sub, MF_STRING | before_ok, ID_SIDE_BEFORE, &windows::core::HSTRING::from(tr("Before the icons")));
-                    let on = match lay.side {
-                        _ if vertical_bar => Some(ID_SIDE_RIGHT),
-                        SIDE_LEFT => Some(ID_SIDE_LEFT),
-                        SIDE_ICONS => Some(ID_SIDE_ICONS),
-                        SIDE_BEFORE => Some(ID_SIDE_BEFORE),
-                        SIDE_FREE => None,
-                        _ => Some(ID_SIDE_RIGHT),
-                    };
-                    match on {
-                        Some(on) => {
-                            let _ = CheckMenuRadioItem(sub, ID_SIDE_RIGHT as u32, ID_SIDE_BEFORE as u32, on as u32, MF_BYCOMMAND.0);
-                        }
-                        None => {
-                            // Put somewhere with the mouse ("Position on the taskbar > Change position").
-                            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED | MF_CHECKED, 0, &windows::core::HSTRING::from(tr("Where you moved it")));
-                        }
-                    }
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Widget position")));
-                    icons.set(widget, n as u32, true, ui::glyph::SETTINGS);
-                }
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(compact),
-                    ID_COMPACT,
-                    &windows::core::HSTRING::from(tr("Icons above percentages (narrower)")),
-                );
-                icons.set(widget, ID_COMPACT as u32, false, ui::glyph::SHRINK);
-                if let Ok(sub) = CreatePopupMenu() {
-                    let mut checked = ID_POSITION_CUSTOM;
-                    for (i, px) in POSITION_OFFSETS.iter().enumerate() {
-                        let label = if *px == 0 { tr("Next to the notification area") } else { trf("{px} px to the left", &[("px", &px.to_string())]) };
-                        let grey = if align_left && !vertical_bar { MF_GRAYED } else { MF_ENABLED };
-                        let _ = AppendMenuW(sub, MF_STRING | grey, ID_POSITION_FIRST + i, &windows::core::HSTRING::from(label));
-                        if *px == offset {
-                            checked = ID_POSITION_FIRST + i;
-                        }
-                    }
-                    if checked == ID_POSITION_CUSTOM {
-                        // Set with the 10 px steps (or by hand in the registry, TaskbarOffset).
-                        let label = trf("Custom: {px} px to the left", &[("px", &offset.to_string())]);
-                        let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, ID_POSITION_CUSTOM, &windows::core::HSTRING::from(label));
-                    }
-                    let _ = CheckMenuRadioItem(sub, ID_POSITION_FIRST as u32, ID_POSITION_CUSTOM as u32, checked as u32, MF_BYCOMMAND.0);
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let step = |on: bool| if on && !(align_left && !vertical_bar) { MF_STRING } else { MF_STRING | MF_GRAYED };
-                    let _ = AppendMenuW(sub, step(offset < POSITION_MAX), ID_POSITION_LEFT, &windows::core::HSTRING::from(tr("Move 10 px left")));
-                    icons.set(sub, ID_POSITION_LEFT as u32, false, ui::glyph::LEFT);
-                    let _ = AppendMenuW(sub, step(offset > 0), ID_POSITION_RIGHT, &windows::core::HSTRING::from(tr("Move 10 px right")));
-                    icons.set(sub, ID_POSITION_RIGHT as u32, false, ui::glyph::RIGHT);
-                    // Anywhere along the taskbar: the widget follows the mouse, a click puts it down.
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let _ = AppendMenuW(
-                        sub,
-                        MF_STRING | if vertical_bar { MF_GRAYED } else { MF_ENABLED },
-                        ID_POSITION_MOVE,
-                        &windows::core::HSTRING::from(tr("Change position (move it, then click)")),
-                    );
-                    icons.set(sub, ID_POSITION_MOVE as u32, false, ui::glyph::SETTINGS);
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Position on the taskbar")));
-                    icons.set(widget, n as u32, true, ui::glyph::SETTINGS);
-                }
-                if let Ok(sub) = CreatePopupMenu() {
-                    let mut checked = ID_HEIGHT_CUSTOM;
-                    for (i, px) in HEIGHT_OFFSETS.iter().enumerate() {
-                        let label = match *px {
-                            0 => tr("Centred"),
-                            p if p < 0 => trf("{px} px up", &[("px", &(-p).to_string())]),
-                            p => trf("{px} px down", &[("px", &p.to_string())]),
-                        };
-                        let _ = AppendMenuW(sub, MF_STRING, ID_HEIGHT_FIRST + i, &windows::core::HSTRING::from(label));
-                        if *px == offset_y {
-                            checked = ID_HEIGHT_FIRST + i;
-                        }
-                    }
-                    if checked == ID_HEIGHT_CUSTOM {
-                        let label = if offset_y < 0 {
-                            trf("Custom: {px} px up", &[("px", &(-offset_y).to_string())])
-                        } else {
-                            trf("Custom: {px} px down", &[("px", &offset_y.to_string())])
-                        };
-                        let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, ID_HEIGHT_CUSTOM, &windows::core::HSTRING::from(label));
-                    }
-                    let _ = CheckMenuRadioItem(sub, ID_HEIGHT_FIRST as u32, ID_HEIGHT_CUSTOM as u32, checked as u32, MF_BYCOMMAND.0);
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let step = |on: bool| if on { MF_STRING } else { MF_STRING | MF_GRAYED };
-                    let _ = AppendMenuW(sub, step(offset_y > -HEIGHT_MAX), ID_HEIGHT_UP, &windows::core::HSTRING::from(tr("Move 10 px up")));
-                    icons.set(sub, ID_HEIGHT_UP as u32, false, ui::glyph::UP);
-                    let _ = AppendMenuW(sub, step(offset_y < HEIGHT_MAX), ID_HEIGHT_DOWN, &windows::core::HSTRING::from(tr("Move 10 px down")));
-                    icons.set(sub, ID_HEIGHT_DOWN as u32, false, ui::glyph::DOWN);
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Height on the taskbar")));
-                    icons.set(widget, n as u32, true, ui::glyph::SETTINGS);
-                }
-                // With more than one monitor: all of them, the main one only, or one other monitor only.
-                if !others.is_empty()
-                    && let Ok(sub) = CreatePopupMenu()
-                {
-                    let _ = AppendMenuW(sub, MF_STRING, ID_MONITOR_ALL, &windows::core::HSTRING::from(tr("All monitors")));
-                    let _ = AppendMenuW(sub, MF_STRING, ID_MONITOR_MAIN, &windows::core::HSTRING::from(tr("Main monitor only")));
-                    let ids: Vec<String> = others.iter().map(|o| o.0.clone()).collect();
-                    let checked = match choice.as_str() {
-                        "all" => ID_MONITOR_ALL,
-                        "main" => ID_MONITOR_MAIN,
-                        id => find_monitor(&ids, id).map(|i| ID_MONITOR_FIRST + i).unwrap_or(ID_MONITOR_GONE),
-                    };
-                    for (i, (_, label)) in others.iter().enumerate() {
-                        let _ = AppendMenuW(sub, MF_STRING, ID_MONITOR_FIRST + i, &windows::core::HSTRING::from(trf("{monitor} only", &[("monitor", label)])));
-                    }
-                    if checked == ID_MONITOR_GONE {
-                        let _ = AppendMenuW(
-                            sub,
-                            MF_STRING | MF_GRAYED,
-                            ID_MONITOR_GONE,
-                            &windows::core::HSTRING::from(tr("Chosen monitor (not connected, shown on main)")),
-                        );
-                    }
-                    let _ = CheckMenuRadioItem(sub, ID_MONITOR_ALL as u32, ID_MONITOR_GONE as u32, checked as u32, MF_BYCOMMAND.0);
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Show widget on")));
-                    icons.set(widget, n as u32, true, ui::glyph::MONITOR);
-                    let _ = AppendMenuW(widget, MF_STRING | check(mirroring), ID_MIRRORING, &windows::core::HSTRING::from(tr("Mirror other widgets")));
-                    icons.set(widget, ID_MIRRORING as u32, false, ui::glyph::COPY);
-                }
-                let n = GetMenuItemCount(Some(menu));
-                let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, widget.0 as usize, &windows::core::HSTRING::from(tr("Widget")));
-                icons.set(menu, n as u32, true, ui::glyph::VIEW);
-            }
-            // Settings: reading, language, autostart and updates.
-            if let Ok(settings_menu) = CreatePopupMenu() {
-                ui::MenuIcons::check_or_icon(settings_menu);
-                // Language: Windows' language, every built-in and user language, and a new one.
-                if let Ok(sub) = CreatePopupMenu() {
-                    ui::MenuIcons::check_or_icon(sub);
-                    let chosen = language_choice();
-                    // Names the language it resolves to: Windows' display language, not its region format.
-                    let codes: Vec<String> = languages.iter().map(|(c, _)| c.clone()).collect();
-                    let auto = prayerbar::i18n::pick(&prayerbar::i18n::windows_language(), &codes);
-                    let auto_name = languages.iter().find(|(c, _)| c.eq_ignore_ascii_case(&auto)).map_or(auto.as_str(), |(_, n)| n.as_str());
-                    let auto_label = format!("{} ({auto_name})", tr("Windows language"));
-                    let _ = AppendMenuW(sub, MF_STRING | check(chosen.is_empty()), ID_LANG_AUTO, &windows::core::HSTRING::from(auto_label));
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    for (i, (code, name)) in languages.iter().enumerate().take(ID_LANG_LAST - ID_LANG_FIRST + 1) {
-                        let on = chosen.eq_ignore_ascii_case(code);
-                        let _ = AppendMenuW(sub, MF_STRING | check(on), ID_LANG_FIRST + i, &windows::core::HSTRING::from(name.as_str()));
-                    }
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let _ = AppendMenuW(sub, MF_STRING, ID_LANG_NEW, &windows::core::HSTRING::from(tr("Create your own language...")));
-                    icons.set(sub, ID_LANG_NEW as u32, false, ui::glyph::ADD);
-                    let _ = AppendMenuW(sub, MF_STRING, ID_LANG_FOLDER, &windows::core::HSTRING::from(tr("Open the languages folder")));
-                    icons.set(sub, ID_LANG_FOLDER as u32, false, ui::glyph::FOLDER);
-                    let n = GetMenuItemCount(Some(settings_menu));
-                    let _ = AppendMenuW(settings_menu, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Language")));
-                    icons.set(settings_menu, n as u32, true, ui::glyph::LANGUAGE);
-                }
-                let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                let _ = AppendMenuW(
-                    settings_menu,
-                    MF_STRING | check(ui::autostart_enabled(autostart_name())),
-                    ID_AUTOSTART,
-                    &windows::core::HSTRING::from(tr("Automatically start with Windows")),
-                );
-                icons.set(settings_menu, ID_AUTOSTART as u32, false, ui::glyph::POWER);
-                let _ = AppendMenuW(settings_menu, MF_STRING | check(auto_update()), ID_AUTO_UPDATE, &windows::core::HSTRING::from(tr("Automatically check for updates")));
-                icons.set(settings_menu, ID_AUTO_UPDATE as u32, false, ui::glyph::SYNC);
-                let _ = AppendMenuW(
-                    settings_menu,
-                    MF_STRING
-                        | check(silent_install())
-                        | if auto_update() { MF_ENABLED } else { MF_GRAYED },
-                    ID_SILENT_UPDATE,
-                    &windows::core::HSTRING::from(tr("Install updates silently")),
-                );
-                icons.set(settings_menu, ID_SILENT_UPDATE as u32, false, ui::glyph::SILENT);
-                let n = GetMenuItemCount(Some(menu));
-                let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, settings_menu.0 as usize, &windows::core::HSTRING::from(tr("Settings")));
-                icons.set(menu, n as u32, true, ui::glyph::SETTINGS);
-            }
-            // Help: updates, other versions, the project's page and the latest
-            // releases (their pages; loaded in the background).
-            if let Ok(sub) = CreatePopupMenu() {
-                ui::MenuIcons::check_or_icon(sub);
-                let busy = UPDATE_BUSY.load(std::sync::atomic::Ordering::Relaxed);
-                let label = if busy { tr("Checking for updates...") } else { tr("Check for updates...") };
-                let _ = AppendMenuW(sub, MF_STRING | if busy { MF_GRAYED } else { MF_ENABLED }, ID_CHECK_UPDATES, &windows::core::HSTRING::from(label));
-                icons.set(sub, ID_CHECK_UPDATES as u32, false, ui::glyph::DOWNLOAD);
-                let _ = AppendMenuW(sub, MF_STRING, ID_VERSIONS, &windows::core::HSTRING::from(tr("Install another version...")));
-                icons.set(sub, ID_VERSIONS as u32, false, ui::glyph::HISTORY);
-                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                let _ = AppendMenuW(sub, MF_STRING, ID_HELP_GITHUB, &windows::core::HSTRING::from(tr("Go to the GitHub page")));
-                icons.set(sub, ID_HELP_GITHUB as u32, false, ui::glyph::INFO);
-                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &windows::core::HSTRING::from(tr("Recent updates")));
-                let releases = recent_releases();
-                if releases.is_empty() {
-                    let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &windows::core::HSTRING::from(tr("Loading...")));
-                }
-                for (i, (version, _)) in releases.iter().enumerate().take(HELP_RELEASES) {
-                    let label = if *version == prayerbar::install::VERSION { format!("v{version}  ✓") } else { format!("v{version}") };
-                    let _ = AppendMenuW(sub, MF_STRING, ID_HELP_RELEASE_FIRST + i, &windows::core::HSTRING::from(label));
-                }
-                let n = GetMenuItemCount(Some(menu));
-                let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Help")));
-                icons.set(menu, n as u32, true, ui::glyph::INFO);
-            }
+            let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &windows::core::HSTRING::from(tr("Settings…")));
+            icons.set(menu, ID_SETTINGS as u32, false, ui::glyph::SETTINGS);
+            let busy = UPDATE_BUSY.load(std::sync::atomic::Ordering::Relaxed);
+            let label = if busy { tr("Checking for updates...") } else { tr("Check for updates") };
+            let _ = AppendMenuW(menu, MF_STRING | if busy { MF_GRAYED } else { MF_ENABLED }, ID_CHECK_UPDATES, &windows::core::HSTRING::from(label));
+            icons.set(menu, ID_CHECK_UPDATES as u32, false, ui::glyph::DOWNLOAD);
+            let _ = AppendMenuW(menu, MF_STRING, ID_ABOUT, &windows::core::HSTRING::from(tr("About PrayerBar")));
+            icons.set(menu, ID_ABOUT as u32, false, ui::glyph::INFO);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, &windows::core::HSTRING::from(tr("Exit")));
             icons.set(menu, ID_EXIT as u32, false, ui::glyph::EXIT);
@@ -4398,190 +4040,24 @@ unsafe fn show_menu(from: Option<HWND>) {
                 ID_EXIT => {
                     let _ = DestroyWindow(main);
                 }
+                ID_SETTINGS => {
+                    with_app(|a| a.open_settings());
+                }
                 ID_CHECK_UPDATES => check_for_updates(main, false),
-                ID_VERSIONS => open_version_list(main),
-                ID_ICONS_MODE => {
-                    let on = with_app(|a| {
-                        a.icons_mode = !a.icons_mode;
-                        save_dword("NotificationIcons", a.icons_mode as u32);
-                        if a.icons_mode {
-                            a.set_fallback(true);
-                        } else {
-                            a.set_fallback(false);
-                            a.tick();
-                        }
-                        a.icons_mode
-                    })
-                    .unwrap_or(false);
-                    if on {
-                        message(
-                            main,
-                            &tr(
-                                "PrayerBar now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn PrayerBar on.",
-                            ),
-                            MB_OK | MB_ICONINFORMATION,
-                        );
-                    }
-                }
-                ID_SIDE_RIGHT | ID_SIDE_LEFT | ID_SIDE_ICONS | ID_SIDE_BEFORE => {
-                    let side = match cmd.0 as usize {
-                        ID_SIDE_LEFT => SIDE_LEFT,
-                        ID_SIDE_ICONS => SIDE_ICONS,
-                        ID_SIDE_BEFORE => SIDE_BEFORE,
-                        _ => SIDE_RIGHT,
-                    };
-                    with_app(|a| a.change_layout(target, true, |l| l.side = side));
-                }
-                ID_POSITION_MOVE => {
-                    with_app(|a| a.begin_move(target));
-                }
-                ID_MIRRORING => {
-                    let on = !mirroring;
-                    message(
-                        main,
-                        &tr(if on { MIRROR_ON_TEXT } else { MIRROR_OFF_TEXT }),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
-                    with_app(|a| {
-                        // Turning it off: every copy starts from the main widget's place and order.
-                        if !on {
-                            let lay = a.main_layout();
-                            let bars: Vec<HWND> = a.mirrors.iter().chain(a.parked.iter()).map(|m| m.0).collect();
-                            for bar in bars {
-                                if load_layout(bar, &lay.look).is_none() {
-                                    let key = widget_key(bar);
-                                    save_layout(&key, &lay);
-                                    save_look(&key, &lay.look);
-                                }
-                            }
-                        }
-                        a.mirroring = on;
-                        save_dword("MirrorWidgets", on as u32);
-                        for v in a.views.values_mut() {
-                            v.lay = None;
-                        }
-                        a.last_place = Default::default();
-                        a.paint();
-                        a.sync_mirrors();
-                    });
-                }
-                ID_HELP_GITHUB => open_url(&format!("https://github.com/{}", prayerbar::update::REPO)),
-                id if (ID_HELP_RELEASE_FIRST..ID_HELP_RELEASE_FIRST + HELP_RELEASES).contains(&id) => {
-                    if let Some((_, url)) = recent_releases().get(id - ID_HELP_RELEASE_FIRST) {
-                        open_url(url);
-                    }
-                }
-                ID_COMPACT => {
-                    with_app(|a| {
-                        a.set_look(target, |l| l.compact = !l.compact);
-                        a.pop_changed(target);
-                    });
-                }
-                ID_GREY_CARD => {
-                    with_app(|a| {
-                        a.grey_card = !a.grey_card;
-                        save_dword("GreyCard", a.grey_card as u32);
-                        a.card_cache.clear();
-                    });
-                }
-                ID_BACKGROUND => {
-                    with_app(|a| a.set_look(target, |l| l.background = !l.background));
-                }
-                id if (ID_POSITION_FIRST..ID_POSITION_FIRST + POSITION_OFFSETS.len()).contains(&id) => {
-                    with_app(|a| a.change_layout(target, true, |l| l.offset = POSITION_OFFSETS[id - ID_POSITION_FIRST]));
-                }
-                ID_POSITION_LEFT => {
-                    with_app(|a| a.change_layout(target, true, |l| l.offset = (offset + 10).min(POSITION_MAX)));
-                }
-                ID_POSITION_RIGHT => {
-                    with_app(|a| a.change_layout(target, true, |l| l.offset = offset.saturating_sub(10)));
-                }
-                id if (ID_HEIGHT_FIRST..ID_HEIGHT_FIRST + HEIGHT_OFFSETS.len()).contains(&id) => {
-                    with_app(|a| a.change_layout(target, true, |l| l.offset_y = HEIGHT_OFFSETS[id - ID_HEIGHT_FIRST]));
-                }
-                ID_HEIGHT_UP => {
-                    with_app(|a| a.change_layout(target, true, |l| l.offset_y = (offset_y - 10).max(-HEIGHT_MAX)));
-                }
-                ID_HEIGHT_DOWN => {
-                    with_app(|a| a.change_layout(target, true, |l| l.offset_y = (offset_y + 10).min(HEIGHT_MAX)));
-                }
-                id if id == ID_MONITOR_ALL || id == ID_MONITOR_MAIN || (ID_MONITOR_FIRST..ID_MONITOR_FIRST + others.len()).contains(&id) => {
-                    let v = match id {
-                        ID_MONITOR_ALL => "all".to_string(),
-                        ID_MONITOR_MAIN => "main".to_string(),
-                        i => others[i - ID_MONITOR_FIRST].0.clone(),
-                    };
-                    prayerbar::util::reg_set_string(SETTINGS_KEY, "WidgetMonitor", &v);
-                    with_app(|a| {
-                        a.choice = v;
-                        a.sync_mirrors();
-                    });
-                }
-                ID_AUTOSTART => {
-                    let on = !ui::autostart_enabled(autostart_name());
-                    ui::set_autostart(autostart_name(), on);
-                    if on {
-                        // A "disabled" state left in Task Manager would keep it from starting.
-                        prayerbar::util::reg_delete_value(prayerbar::install::STARTUP_APPROVED_KEY, autostart_name());
-                    }
-                }
-                ID_AUTO_UPDATE => {
-                    let on = !auto_update();
-                    save_dword("AutoCheckUpdates", on as u32);
-                    if on {
-                        message(
-                            main,
-                            &tr(
-                                "Automatic update check is on.\n\nPrayerBar looks for a new version only when it starts (at sign-in or when you start it), not while it runs. When there is one, it asks you whether to update (or, with \"Install updates silently\", installs it in the background).",
-                            ),
-                            MB_OK | MB_ICONINFORMATION,
-                        );
-                    }
-                }
-                ID_SILENT_UPDATE => {
-                    let on = !silent_install();
-                    save_dword("SilentUpdates", on as u32);
-                    if on {
-                        message(
-                            main,
-                            &tr(
-                                "Silent updates are on.\n\nWhen PrayerBar starts and finds a new version, it downloads it from GitHub, checks its SHA-256 checksum and installs it in the background, without asking and without showing anything. Your settings and autostart are kept.",
-                            ),
-                            MB_OK | MB_ICONINFORMATION,
-                        );
-                    }
-                }
-                ID_LANG_AUTO => set_language(""),
-                id if (ID_LANG_FIRST..=ID_LANG_LAST).contains(&id) => {
-                    if let Some((code, _)) = languages.get(id - ID_LANG_FIRST) {
-                        set_language(code);
-                    }
-                }
-                ID_LANG_NEW => match prayerbar::i18n::create_template() {
-                    Ok(path) => {
-                        let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
-                        message(
-                            main,
-                            &trf(
-                                "A new language file was created:\n{path}\n\nIt lists every text of PrayerBar. Write the translation after the equals sign on each line, set @code and @name at the top, save it, and then pick it in the Language menu. Texts you leave out stay in English.",
-                                &[("path", &path.display().to_string())],
-                            ),
-                            MB_OK | MB_ICONINFORMATION,
-                        );
-                    }
-                    Err(e) => {
-                        message(main, &trf("Could not create the language file:\n{error}", &[("error", &e.to_string())]), MB_OK | MB_ICONWARNING);
-                    }
-                },
-                ID_LANG_FOLDER => {
-                    let dir = prayerbar::i18n::user_dir();
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-                }
+                ID_ABOUT => show_about(main),
                 _ => {}
             }
         }
     }
+}
+
+/// About PrayerBar: name, version, licence and credits.
+fn show_about(owner: HWND) {
+    let text = format!(
+        "PrayerBar {}\n\nPrayer times on the Windows taskbar.\n\nLicence: GPL-3.0-or-later.\n\nBased on BatteryHub by ferloom (github.com/ferloom/Wireless-Device-Battery-Monitor).\nCity data: GeoNames (geonames.org), CC BY 4.0.",
+        prayerbar::install::VERSION
+    );
+    message(owner, &text, MB_OK | MB_ICONINFORMATION);
 }
 
 
@@ -4681,8 +4157,6 @@ fn glide_ease(t0: Instant) -> f32 {
 const SHORT_ROOM_TEXT: &str = n_(
     "The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position."
 );
-const MIRROR_ON_TEXT: &str = n_("Mirror other widgets is on.\n\nThe widgets on all your taskbars now look and behave the same: moving the widget, changing its position or height, or dragging a device to another place on one taskbar changes every taskbar alike. Each widget is still drawn for its own monitor (its own scaling and resolution).");
-const MIRROR_OFF_TEXT: &str = n_("Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now.");
 
 // ---- window procedures -------------------------------------------------------------------------
 
@@ -5090,6 +4564,8 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 with_app(|a| {
                     if a.moving.is_some() {
                         a.end_move(true);
+                    } else {
+                        a.open_settings();
                     }
                 });
                 LRESULT(0)
@@ -5218,8 +4694,14 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 // Explorer *sends* this one. A menu opened inside it has its drawing messages
                 // refused as sent ones (handle_menu_message) and comes up empty, so it is
                 // opened once this message is done.
-                if matches!((lp.0 & 0xFFFF) as u32, WM_RBUTTONUP | WM_CONTEXTMENU) {
-                    let _ = PostMessageW(Some(hwnd), WM_TRAY_MENU, WPARAM(0), LPARAM(0));
+                match (lp.0 & 0xFFFF) as u32 {
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        let _ = PostMessageW(Some(hwnd), WM_TRAY_MENU, WPARAM(0), LPARAM(0));
+                    }
+                    WM_LBUTTONUP => {
+                        with_app(|a| a.open_settings());
+                    }
+                    _ => {}
                 }
                 LRESULT(0)
             }
@@ -5404,6 +4886,60 @@ fn main() {
 mod tests {
     use super::*;
 
+    const TAB: char = '\u{9}';
+
+    fn amman() -> PrayerPrefs {
+        PrayerPrefs {
+            city: Some(prayerbar::prefs::SavedCity { name: "Amman".into(), country: "JO".into(), lat: 31.9539, lon: 35.9106 }),
+            method: None,
+            asr: None,
+            notify: [true, false, true, true, true, true],
+            clock24: true,
+            language: prayerbar::prefs::Lang::En,
+        }
+    }
+
+    fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<chrono::FixedOffset> {
+        chrono::FixedOffset::east_opt(3 * 3600).unwrap().with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    }
+
+    #[test]
+    fn entry_without_city_says_set_city() {
+        let p = PrayerPrefs { city: None, ..amman() };
+        let e = prayer_entry_at(&p, at(2026, 12, 2, 14, 0));
+        assert_eq!(e.key, "prayer:next");
+        assert_eq!(e.level_text, "Set city");
+        assert!(e.detail.is_empty());
+    }
+
+    #[test]
+    fn entry_amman_rows() {
+        let e = prayer_entry_at(&amman(), at(2026, 12, 2, 14, 0));
+        assert_eq!(e.key, "prayer:next");
+        assert_eq!(e.name, "Amman");
+        assert!(e.level_text.starts_with("Asr "), "{}", e.level_text);
+        let rows: Vec<Vec<&str>> = e.detail.lines().map(|l| l.split(TAB).collect()).collect();
+        assert_eq!(rows.len(), 6, "{}", e.detail);
+        let names: Vec<&str> = rows.iter().map(|r| r[1]).collect();
+        assert_eq!(names, ["Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"]);
+        let flags: Vec<&str> = rows.iter().map(|r| r[0]).collect();
+        assert_eq!(flags, ["0", "0", "0", "1", "0", "0"]);
+        assert_eq!(rows[3][3], "العصر");
+        // 24-hour clock, local time: Amman's Asr on 2 Dec is 15:13 (Task 2's reference table).
+        assert_eq!(rows[3][2], "15:13");
+        assert_eq!(e.level_text, "Asr 1h 13m");
+        assert!(e.via.contains("Jordan"), "{}", e.via);
+        // Past Isha the countdown is to tomorrow's Fajr and no row is flagged.
+        let late = prayer_entry_at(&amman(), at(2026, 12, 2, 23, 0));
+        assert!(late.level_text.starts_with("Fajr "), "{}", late.level_text);
+        assert!(!late.detail.lines().any(|l| l.starts_with('1')));
+        // 12-hour clock.
+        let p12 = PrayerPrefs { clock24: false, ..amman() };
+        let e12 = prayer_entry_at(&p12, at(2026, 12, 2, 14, 0));
+        let asr = e12.detail.lines().nth(3).unwrap().split(TAB).nth(2).unwrap().to_string();
+        assert_eq!(asr, "3:13 PM");
+    }
+
     #[test]
     fn stored_releases() {
         let page = format!("https://github.com/{}/releases/tag/v2.2", prayerbar::update::REPO);
@@ -5503,12 +5039,14 @@ mod tests {
     #[test]
     fn an_entry_is_its_icon_and_its_text() {
         let mut app = App::default();
-        let d = entries().remove(0);
+        let d = DeviceStatus { key: "prayer:next".into(), level_text: "Asr 1h 12m".into(), ..Default::default() };
         let p = pieces_of(&mut app, d.clone());
         assert_eq!(p.len(), 2);
         let (icons, text) = app.strip_fonts(1.0);
+        // The crescent moon for prayer entries.
+        assert_eq!(p[0].m.a, mask("\u{E708}", icons, false).a);
         assert_eq!(p[0].m.a, device_icon(&d, icons, false).a);
-        assert_eq!(p[1].m.a, mask("PrayerBar", text, false).a);
+        assert_eq!(p[1].m.a, mask("Asr 1h 12m", text, false).a);
     }
 
     #[test]
@@ -5519,14 +5057,6 @@ mod tests {
         let look = Look { background: true, ..Default::default() };
         assert_eq!(look.switches(), [false, true]);
         assert_eq!(Look::from_switches(look.switches()), look);
-    }
-
-    #[test]
-    fn the_placeholder_entry_shows_its_text() {
-        let e = entries();
-        assert_eq!(e.len(), 1);
-        assert_eq!(e[0].key, "prayer:next");
-        assert_eq!((e[0].percent, e[0].level().as_str()), (-1, "PrayerBar"));
     }
 
     #[test]

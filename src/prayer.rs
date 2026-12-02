@@ -55,10 +55,76 @@ pub enum CalcMethod {
     MoonsightingCommittee,
 }
 
+impl CalcMethod {
+    pub const ALL: [CalcMethod; 13] = [
+        CalcMethod::Jordan, CalcMethod::Dubai, CalcMethod::UmmAlQura, CalcMethod::Egyptian, CalcMethod::Karachi,
+        CalcMethod::Turkey, CalcMethod::MuslimWorldLeague, CalcMethod::NorthAmerica, CalcMethod::Kuwait,
+        CalcMethod::Qatar, CalcMethod::Singapore, CalcMethod::Tehran, CalcMethod::MoonsightingCommittee,
+    ];
+    /// Stable name stored in the registry.
+    pub fn key(self) -> &'static str {
+        match self {
+            CalcMethod::Jordan => "Jordan",
+            CalcMethod::Dubai => "Dubai",
+            CalcMethod::UmmAlQura => "UmmAlQura",
+            CalcMethod::Egyptian => "Egyptian",
+            CalcMethod::Karachi => "Karachi",
+            CalcMethod::Turkey => "Turkey",
+            CalcMethod::MuslimWorldLeague => "MuslimWorldLeague",
+            CalcMethod::NorthAmerica => "NorthAmerica",
+            CalcMethod::Kuwait => "Kuwait",
+            CalcMethod::Qatar => "Qatar",
+            CalcMethod::Singapore => "Singapore",
+            CalcMethod::Tehran => "Tehran",
+            CalcMethod::MoonsightingCommittee => "MoonsightingCommittee",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<CalcMethod> {
+        CalcMethod::ALL.into_iter().find(|m| m.key() == s)
+    }
+    /// English name shown to the user.
+    pub fn label(self) -> &'static str {
+        match self {
+            CalcMethod::Jordan => "Jordan (Awqaf)",
+            CalcMethod::Dubai => "Dubai (IACAD)",
+            CalcMethod::UmmAlQura => "Umm al-Qura",
+            CalcMethod::Egyptian => "Egyptian General Authority",
+            CalcMethod::Karachi => "Karachi (Islamic Sciences)",
+            CalcMethod::Turkey => "Turkey (Diyanet)",
+            CalcMethod::MuslimWorldLeague => "Muslim World League",
+            CalcMethod::NorthAmerica => "ISNA (North America)",
+            CalcMethod::Kuwait => "Kuwait",
+            CalcMethod::Qatar => "Qatar",
+            CalcMethod::Singapore => "Singapore (MUIS)",
+            CalcMethod::Tehran => "Tehran",
+            CalcMethod::MoonsightingCommittee => "Moonsighting Committee",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AsrMethod {
     Standard,
     Hanafi,
+}
+
+impl AsrMethod {
+    pub fn key(self) -> &'static str {
+        match self {
+            AsrMethod::Standard => "Standard",
+            AsrMethod::Hanafi => "Hanafi",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<AsrMethod> {
+        [AsrMethod::Standard, AsrMethod::Hanafi].into_iter().find(|a| a.key() == s)
+    }
+    /// English name shown to the user ("Asr standard").
+    pub fn label(self) -> &'static str {
+        match self {
+            AsrMethod::Standard => "standard",
+            AsrMethod::Hanafi => "Hanafi",
+        }
+    }
 }
 
 pub fn default_method(country: &str) -> (CalcMethod, AsrMethod) {

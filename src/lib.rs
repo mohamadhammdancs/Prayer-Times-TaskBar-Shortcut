@@ -11,6 +11,7 @@ pub mod hijri;
 pub mod i18n;
 pub mod install;
 pub mod prayer;
+pub mod prefs;
 pub mod settings;
 pub mod tray_probe;
 pub mod ui;

@@ -7,10 +7,10 @@ pub enum DeviceKind {
 }
 
 impl DeviceKind {
-    /// Segoe MDL2 / Fluent icon glyph for the kind (a clock for now).
+    /// Segoe MDL2 / Fluent icon glyph for the kind (a crescent moon, U+E708).
     pub fn glyph(self) -> char {
         match self {
-            DeviceKind::Other => '\u{E823}',
+            DeviceKind::Other => '\u{E708}',
         }
     }
 }
@@ -26,13 +26,15 @@ pub struct DeviceStatus {
     pub percent: i32,
     /// Text shown on the strip when `percent` is -1.
     pub level_text: String,
-    /// A second line for the hover card.
+    /// The hover card's body (for a prayer entry: one tab-separated row per prayer).
     pub detail: String,
+    /// The hover card's footer (for a prayer entry: the calculation method).
+    pub via: String,
 }
 
 impl Default for DeviceStatus {
     fn default() -> Self {
-        Self { key: String::new(), name: String::new(), kind: DeviceKind::Other, percent: -1, level_text: String::new(), detail: String::new() }
+        Self { key: String::new(), name: String::new(), kind: DeviceKind::Other, percent: -1, level_text: String::new(), detail: String::new(), via: String::new() }
     }
 }
 

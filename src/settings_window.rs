@@ -62,6 +62,16 @@ fn city_label(name: &str, country: &str) -> String {
     if country.is_empty() { name.to_string() } else { format!("{name}, {country}") }
 }
 
+/// A search result's line: in the Arabic window the Arabic name leads when there is one
+/// ("عمّان - Amman, JO"); the English name stays, as it is what gets saved.
+fn result_label(lang: Lang, c: &City) -> String {
+    if lang == Lang::Ar && !c.name_ar.is_empty() {
+        format!("{} - {}", c.name_ar, city_label(c.name, c.country))
+    } else {
+        city_label(c.name, c.country)
+    }
+}
+
 /// What Save hands back: the prefs, and the two switches kept outside them.
 #[derive(Clone, PartialEq, Debug)]
 struct Choice {
@@ -293,7 +303,7 @@ fn show_city(hwnd: HWND, lang: Lang, city: Option<&SavedCity>) {
 /// The search box changed: lists the matching cities.
 fn search(hwnd: HWND, s: &State) {
     let results = cities::search(&text_of(hwnd, CITY_EDIT), MAX_RESULTS);
-    let labels: Vec<String> = results.iter().map(|c| city_label(c.name, c.country)).collect();
+    let labels: Vec<String> = results.iter().map(|c| result_label(s.lang, c)).collect();
     s.data.borrow_mut().results = results;
     send(hwnd, CITY_LIST, LB_RESETCONTENT, 0, 0);
     for label in labels {

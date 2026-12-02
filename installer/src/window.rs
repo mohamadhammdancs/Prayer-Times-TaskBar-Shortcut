@@ -400,7 +400,7 @@ impl Ui {
         let p = self.px(32.0);
         let st = self.st.clone();
         let plan = setup::plan(&st);
-        let mut y = self.header(b, w, self.px(28.0) + dy, '\u{E83F}', t.accent, &format!("PrayerBar {}", self.version_label()), &tr(self.ed.description));
+        let mut y = self.header(b, w, self.px(28.0) + dy, '\u{E708}', t.accent, &format!("PrayerBar {}", self.version_label()), &tr(self.ed.description));
         // What is installed now.
         let card_h = self.px(96.0);
         b.card(p as f32, y as f32, (w - 2 * p) as f32, card_h as f32, 8.0 * self.s, t.card, t.stroke);

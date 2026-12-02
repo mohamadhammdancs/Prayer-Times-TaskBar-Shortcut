@@ -47,6 +47,8 @@ const REDRAW_EVERY: std::time::Duration = std::time::Duration::from_millis(2_900
 
 /// Opens the menu a notification-area icon asked for (see WM_TRAY).
 const WM_TRAY_MENU: u32 = WM_APP + 32;
+/// Opens the settings window (posted, so it runs its own message loop with the app not borrowed).
+const WM_OPEN_SETTINGS: u32 = WM_APP + 33;
 /// Another window came to the front: copies over a full-screen window step aside at once.
 const WM_FOREGROUND: u32 = WM_APP + 20;
 // Not exported by the windows crate's WindowsAndMessaging module.
@@ -361,8 +363,6 @@ struct App {
     mirroring: bool,
     /// "Grey hover card" (#850).
     grey_card: bool,
-    /// "Change position" running: (strip, where the mouse holds it, its layout before).
-    moving: Option<(HWND, i32, Layout)>,
     /// Strip the right-click menu was opened on (its widget's settings are the ones changed).
     menu_on: HWND,
     /// Copies that lost their room during placement: they pop out (place_mirror_at).
@@ -426,8 +426,6 @@ struct App {
     offset: u32,
     /// Up / down shift of the widget in px (TaskbarOffsetY, + = down).
     offset_y: i32,
-    /// The height shift gliding to offset_y: (shift it started from, when).
-    y_glide: Option<(f32, Instant)>,
     /// The strip gliding to a new place (taskbar client coordinates): (from, to, when).
     glide: Option<(POINT, POINT, Instant)>,
     /// Copies on other monitors gliding to a new place (screen coordinates): (copy, from, to, when).
@@ -560,15 +558,6 @@ fn load_layout(bar: HWND, base: &Look) -> Option<Layout> {
         free_x: prayerbar::util::reg_get_dword(&key, "WidgetFreeX").unwrap_or(0) as i32,
         look: load_look(&key, base),
     })
-}
-
-fn save_layout(key: &str, lay: &Layout) {
-    if let Some(k) = prayerbar::install::create(prayerbar::install::HKCU, key) {
-        k.set_dword("WidgetLeft", lay.side);
-        k.set_dword("TaskbarOffset", lay.offset);
-        k.set_dword("TaskbarOffsetY", lay.offset_y as u32);
-        k.set_dword("WidgetFreeX", lay.free_x as u32);
-    }
 }
 
 /// Windows 11 taskbar icons are centred (Settings > Personalization > Taskbar > Taskbar
@@ -1078,10 +1067,14 @@ impl App {
         if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
 
-    /// Opens the settings window (left click on the entry, or "Settings…" in the menu). The
-    /// settings window comes with Task 6; until then this does nothing. Saving settings there
-    /// must call `refresh()`.
-    fn open_settings(&mut self) {}
+    /// Opens the settings window (left click on the entry, or "Settings…" in the menu), once
+    /// this message is done: see WM_OPEN_SETTINGS.
+    fn open_settings(&mut self) {
+        self.hide_tip();
+        unsafe {
+            let _ = PostMessageW(Some(self.main), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+        }
+    }
 
     /// Reads the entries again and draws the strip (at start, on TIMER_POLL, after resume, a
     /// clock change and saved settings). The cached cards are dropped only when an entry
@@ -1177,7 +1170,7 @@ impl App {
         }
         self.sync_slide_timer();
         self.sync_level_timer();
-        let animating = !self.presence.is_empty() || self.y_glide.is_some() || self.levels_changing();
+        let animating = !self.presence.is_empty() || self.levels_changing();
         if resized || !animating {
             self.last_place.2 = -1; // force a reposition with the new width
             self.place();
@@ -1201,7 +1194,7 @@ impl App {
         }
         let (w, h) = (c.right - c.left, c.bottom - c.top);
         let vertical = if bar == self.taskbar { self.vertical } else { h > w };
-        Target { s, vertical, extent: if vertical { w } else { h }, shift_y: self.shown_offset_y() }
+        Target { s, vertical, extent: if vertical { w } else { h }, shift_y: self.offset_y as f32 }
     }
 
     /// The fonts of the strip (icons, text) for DPI scale `s`.
@@ -1501,88 +1494,6 @@ impl App {
     /// Taskbar of `strip` (the main one for the main strip or an unknown window).
     fn bar_of(&self, strip: HWND) -> HWND {
         self.mirrors.iter().chain(self.parked.iter()).find(|m| m.1 == strip).map_or(self.taskbar, |m| m.0)
-    }
-
-    /// Changes the place and order of the widget in `strip` (every widget's while they mirror the
-    /// main one), saved when `save`, and moves the widgets there.
-    fn change_layout(&mut self, strip: HWND, save: bool, f: impl FnOnce(&mut Layout)) {
-        let before = self.layout_of(strip);
-        let mut lay = before.clone();
-        f(&mut lay);
-        if self.own_layout(strip) {
-            let bar = self.bar_of(strip);
-            if save {
-                save_layout(&widget_key(bar), &lay);
-            }
-            if let Some(v) = self.view_mut(strip) {
-                v.lay = Some(lay.clone());
-            }
-        } else {
-            if save {
-                save_dword("WidgetLeft", lay.side);
-                save_dword("WidgetFreeX", lay.free_x as u32);
-                for (name, v) in [("TaskbarOffset", lay.offset), ("TaskbarOffsetY", lay.offset_y as u32)] {
-                    if v == 0 {
-                        prayerbar::util::reg_delete_value(SETTINGS_KEY, name);
-                    } else {
-                        save_dword(name, v);
-                    }
-                }
-            }
-            if lay.offset_y != self.offset_y {
-                self.y_glide = Some((self.shown_offset_y(), Instant::now()));
-                unsafe {
-                    SetTimer(Some(self.main), TIMER_GLIDE, 15, None);
-                }
-            }
-            self.side = lay.side;
-            self.align_left = lay.side != SIDE_RIGHT;
-            self.after_icons = lay.side == SIDE_ICONS;
-            self.offset = lay.offset;
-            self.offset_y = lay.offset_y;
-            self.free_x = lay.free_x;
-        }
-        if lay.side != before.side {
-            // A new place: the taskbar's items are checked again at once (not a minute-old answer).
-            prayerbar::tray_probe::left_refresh_soon();
-        }
-        self.last_place = Default::default();
-        self.paint();
-        self.place();
-        self.sync_mirrors();
-    }
-
-    /// While moving: the widget's left edge follows the mouse (within its taskbar).
-    fn move_step(&mut self) {
-        let Some((strip, grab, _)) = self.moving.clone() else { return };
-        let bar = self.bar_of(strip);
-        let s = self.view(strip).map_or(1.0, |v| v.scale);
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
-        let mut p = POINT { x: pt.x - grab, y: pt.y };
-        unsafe {
-            let _ = ScreenToClient(bar, &mut p);
-        }
-        let x = (p.x.max(0) as f32 / s).round() as i32;
-        if self.layout_of(strip).side == SIDE_FREE && self.layout_of(strip).free_x == x {
-            return;
-        }
-        self.change_layout(strip, false, |l| {
-            l.side = SIDE_FREE;
-            l.free_x = x;
-        });
-    }
-
-    /// A click ends "Change position": the place is kept (`keep`) or the old one restored.
-    fn end_move(&mut self, keep: bool) {
-        let Some((strip, _, before)) = self.moving.take() else { return };
-        unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
-        let now = self.layout_of(strip);
-        self.change_layout(strip, true, |l| *l = if keep { now } else { before });
     }
 
     /// Left edge (client x of `bar`) of a widget `w` wide on the horizontal taskbar `bar` (screen
@@ -2472,7 +2383,7 @@ impl App {
                 // Shown, same size, only a new place: it glides there (glide_step), like the main strip.
                 let same_size = cur.right - cur.left == size.cx && cur.bottom - cur.top == size.cy;
                 let mut glides = self.mirror_glides.borrow_mut();
-                if !hidden && same_size && !self.popping(strip) && self.moving.is_none() {
+                if !hidden && same_size && !self.popping(strip) {
                     let from = POINT { x: cur.left, y: cur.top };
                     match glides.iter_mut().find(|g| g.0 == strip) {
                         Some(g) if g.2 == sp => {}
@@ -2757,7 +2668,7 @@ impl App {
                 return;
             }
             // A segmented taskbar: no glide, it looks at where the strip is when its windows move.
-            if visible && same_size && from != to && self.moving.is_none() && !segmented(self.taskbar) {
+            if visible && same_size && from != to && !segmented(self.taskbar) {
                 self.glide = Some((from, to, Instant::now()));
                 let _ = SetWindowPos(self.strip, Some(HWND_TOP), 0, 0, 0, 0, raise);
                 SetTimer(Some(self.main), TIMER_GLIDE, 15, None);
@@ -2768,15 +2679,7 @@ impl App {
         }
     }
 
-    /// The height shift drawn now (px before scaling): offset_y, or on its way there.
-    fn shown_offset_y(&self) -> f32 {
-        match self.y_glide {
-            Some((from, t0)) => from + (self.offset_y as f32 - from) * glide_ease(t0),
-            None => self.offset_y as f32,
-        }
-    }
-
-    /// TIMER_GLIDE: one frame of the strip moving and / or its height shift changing.
+    /// TIMER_GLIDE: one frame of the strip (and its copies) moving to a new place.
     fn glide_step(&mut self) {
         if let Some((from, to, t0)) = self.glide {
             let e = glide_ease(t0);
@@ -2806,13 +2709,7 @@ impl App {
             }
         }
         self.mirror_glides.borrow_mut().extend(going);
-        if let Some((_, t0)) = self.y_glide {
-            if glide_ease(t0) >= 1.0 {
-                self.y_glide = None;
-            }
-            self.paint();
-        }
-        if self.glide.is_none() && self.y_glide.is_none() && self.mirror_glides.borrow().is_empty() {
+        if self.glide.is_none() && self.mirror_glides.borrow().is_empty() {
             unsafe {
                 let _ = KillTimer(Some(self.main), TIMER_GLIDE);
             }
@@ -3589,12 +3486,6 @@ fn auto_update() -> bool {
 /// With the automatic check: install a new version in the background without asking (default off).
 fn silent_install() -> bool {
     prayerbar::util::reg_get_dword(SETTINGS_KEY, "SilentUpdates").unwrap_or(0) != 0
-}
-
-fn save_dword(name: &str, value: u32) {
-    if let Some(k) = prayerbar::install::create(prayerbar::install::HKCU, SETTINGS_KEY) {
-        k.set_dword(name, value);
-    }
 }
 
 /// A full-screen window (game, video) is in front on the monitor of taskbar `bar`. Explorer
@@ -4523,13 +4414,7 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             // The context menu is owned by the strip with an auto-hiding taskbar (menu_owner).
             WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
             WM_MOUSEMOVE => {
-                with_app(|a| {
-                    if a.moving.is_some() {
-                        a.move_step();
-                    } else {
-                        a.hover(hwnd, (lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
-                    }
-                });
+                with_app(|a| a.hover(hwnd, (lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32));
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
@@ -4552,26 +4437,11 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
-                // Right-click while moving: back to where it was.
-                if with_app(|a| a.moving.is_some()).unwrap_or(false) {
-                    with_app(|a| a.end_move(false));
-                    return LRESULT(0);
-                }
                 show_menu(Some(hwnd));
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                with_app(|a| {
-                    if a.moving.is_some() {
-                        a.end_move(true);
-                    } else {
-                        a.open_settings();
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_CAPTURECHANGED => {
-                with_app(|a| a.end_move(true));
+                with_app(|a| a.open_settings());
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -4709,6 +4579,17 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 show_menu(None);
                 LRESULT(0)
             }
+            WM_OPEN_SETTINGS => {
+                // Modal (its own message loop) with the app not borrowed, so the strip keeps
+                // ticking. A second request while it is open brings that one to the front.
+                let current = prayerbar::prefs::load(SETTINGS_KEY);
+                if let Some(new) = prayerbar::settings_window::show(hwnd, &current) {
+                    prayerbar::prefs::save(SETTINGS_KEY, &new);
+                    // The strip and the card show the new city / method / clock at once.
+                    with_app(|a| a.refresh());
+                }
+                LRESULT(0)
+            }
             WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
             WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC => {
                 with_app(|a| a.refresh());
@@ -4805,7 +4686,8 @@ fn main() {
         }
         watch_memory();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // No text input anywhere: skip loading the IME / text services framework.
+        // No IME / text services framework: the only text input (the settings window's city
+        // search) is typed with plain keyboard layouts (Latin, Arabic).
         let _ = windows::Win32::UI::Input::Ime::ImmDisableIME(u32::MAX);
 
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -4847,6 +4729,10 @@ fn main() {
             }
             a.refresh();
         });
+        // First run: no city yet, so the settings window asks for one (once the strip is up).
+        if prayerbar::prefs::load(SETTINGS_KEY).city.is_none() {
+            let _ = PostMessageW(Some(main), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+        }
         SetTimer(Some(main), TIMER_POLL, POLL_MS, None);
         SetTimer(Some(main), TIMER_PLACE, 1000, None);
         // Copies hide over full-screen windows at once, not only at the next placement tick.
@@ -4938,6 +4824,22 @@ mod tests {
         let e12 = prayer_entry_at(&p12, at(2026, 12, 2, 14, 0));
         let asr = e12.detail.lines().nth(3).unwrap().split(TAB).nth(2).unwrap().to_string();
         assert_eq!(asr, "3:13 PM");
+    }
+
+    #[test]
+    fn entry_polar_night_says_no_times() {
+        // Longyearbyen in mid-December: the sun never rises. No times, and no panic.
+        let p = PrayerPrefs {
+            city: Some(prayerbar::prefs::SavedCity { name: "Longyearbyen".into(), country: "SJ".into(), lat: 78.2233, lon: 15.6469 }),
+            ..amman()
+        };
+        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
+        for h in [0, 9, 12, 18, 23] {
+            let e = prayer_entry_at(&p, cet.with_ymd_and_hms(2026, 12, 15, h, 30, 0).unwrap());
+            assert_eq!(e.name, "Longyearbyen");
+            assert_eq!(e.level_text, "No times", "at {h}:30");
+            assert!(e.detail.is_empty());
+        }
     }
 
     #[test]

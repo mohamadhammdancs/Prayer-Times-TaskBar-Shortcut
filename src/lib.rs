@@ -13,6 +13,7 @@ pub mod install;
 pub mod prayer;
 pub mod prefs;
 pub mod settings;
+pub mod settings_window;
 pub mod tray_probe;
 pub mod ui;
 pub mod update;

@@ -280,6 +280,60 @@ fn entries() -> (Vec<DeviceStatus>, Lang) {
     (vec![prayer_entry(&prefs, chrono::Local::now())], prefs.language)
 }
 
+/// The prayer times of local day `d` in `tz` (the UTC offset is taken at the day's noon, so DST
+/// changes at night do not matter).
+fn times_on<Tz: TimeZone>(
+    city: &prayerbar::prefs::SavedCity,
+    method: prayerbar::prayer::CalcMethod,
+    asr: prayerbar::prayer::AsrMethod,
+    tz: &Tz,
+    d: NaiveDate,
+) -> Option<prayerbar::prayer::DayTimes>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let offset_min = d
+        .and_hms_opt(12, 0, 0)
+        .and_then(|noon| tz.from_local_datetime(&noon).earliest())
+        .map_or(0, |t| t.offset().fix().local_minus_utc() / 60);
+    prayerbar::prayer::day_times(city.lat, city.lon, d, offset_min, method, asr, prayerbar::hijri::is_ramadan(d))
+}
+
+/// A prayer time as the card shows it (24 h or 12 h clock).
+fn clock_text<Tz: TimeZone>(t: DateTime<Utc>, tz: &Tz, clock24: bool, lang: Lang) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let fmt = if clock24 { "%H:%M" } else { "%-I:%M %p" };
+    let mut time = t.with_timezone(tz).format(fmt).to_string();
+    if lang == Lang::Ar && time.contains('M') {
+        // Western digits in both languages; AM / PM as Arabic apps write them. The
+        // right-to-left mark makes the line read right to left, so "م" comes first
+        // (on the left of the digits) on a card drawn with a left-to-right base.
+        time = format!("\u{200F}{}", time.replace("AM", "ص").replace("PM", "م"));
+    }
+    time
+}
+
+/// The prayers whose time has just come (see `notify::due`) as balloon (title, text) pairs.
+/// `last_check` is the previous check; the first one after start only records the time (no
+/// notification for a prayer that passed before the app started).
+fn prayer_balloons(last_check: &mut Option<DateTime<Utc>>, now: DateTime<Local>) -> Vec<(String, String)> {
+    let now_utc = now.with_timezone(&Utc);
+    let Some(prev) = last_check.replace(now_utc) else { return Vec::new() };
+    let p = prayerbar::prefs::load(SETTINGS_KEY);
+    let (Some(city), Some((method, asr))) = (p.city.as_ref(), p.effective()) else { return Vec::new() };
+    let tz = now.timezone();
+    let Some(today) = times_on(city, method, asr, &tz, now.date_naive()) else { return Vec::new() };
+    prayerbar::notify::due(prev, now_utc, &today, p.notify)
+        .into_iter()
+        .filter_map(|slot| {
+            let at = today.times.iter().find(|(s, _)| *s == slot)?.1;
+            Some(prayerbar::notify::message(p.language, slot, &clock_text(at, &tz, p.clock24, p.language)))
+        })
+        .collect()
+}
+
 fn prayer_entry(p: &PrayerPrefs, now: DateTime<Local>) -> DeviceStatus {
     prayer_entry_at(p, now)
 }
@@ -292,7 +346,7 @@ fn prayer_entry_at<Tz: TimeZone>(p: &PrayerPrefs, now: DateTime<Tz>) -> DeviceSt
 where
     Tz::Offset: std::fmt::Display,
 {
-    use prayerbar::prayer::{day_times, next_slot};
+    use prayerbar::prayer::next_slot;
     let lang = p.language;
     let mut e = DeviceStatus { key: "prayer:next".into(), name: "PrayerBar".into(), percent: -1, ..Default::default() };
     let (Some(city), Some((method, asr))) = (p.city.as_ref(), p.effective()) else {
@@ -303,13 +357,7 @@ where
     e.via = lang.trf("{method} method · Asr {asr}", &[("method", &lang.tr(method.label())), ("asr", &lang.tr(asr.label()))]);
     let tz = now.timezone();
     let today = now.date_naive();
-    // The UTC offset of a local day (taken at its noon, so DST changes at night do not matter).
-    let offset_min = |d: NaiveDate| {
-        d.and_hms_opt(12, 0, 0)
-            .and_then(|noon| tz.from_local_datetime(&noon).earliest())
-            .map_or(0, |t| t.offset().fix().local_minus_utc() / 60)
-    };
-    let times = |d: NaiveDate| day_times(city.lat, city.lon, d, offset_min(d), method, asr, prayerbar::hijri::is_ramadan(d));
+    let times = |d: NaiveDate| times_on(city, method, asr, &tz, d);
     let (Some(t1), Some(t2)) = (times(today), today.succ_opt().and_then(times)) else {
         e.level_text = lang.tr("No times");
         return e;
@@ -318,21 +366,12 @@ where
     let (slot, at) = next_slot(now_utc, &t1, &t2);
     let minutes = ((at - now_utc).num_seconds() + 59) / 60;
     e.level_text = lang.countdown(slot, minutes);
-    let fmt = if p.clock24 { "%H:%M" } else { "%-I:%M %p" };
     e.detail = t1
         .times
         .iter()
         .map(|(s, t)| {
             let next = *s == slot && *t == at;
-            let mut time = t.with_timezone(&tz).format(fmt).to_string();
-            if lang == Lang::Ar {
-                // Western digits in both languages; AM / PM as Arabic apps write them. The
-                // right-to-left mark makes the line read right to left, so "م" comes first
-                // (on the left of the digits) on a card drawn with a left-to-right base.
-                if time.contains('M') {
-                    time = format!("\u{200F}{}", time.replace("AM", "ص").replace("PM", "م"));
-                }
-            }
+            let time = clock_text(*t, &tz, p.clock24, lang);
             format!("{}\t{}\t{}\t{}", if next { "1" } else { "0" }, s.en(), time, s.ar())
         })
         .collect::<Vec<_>>()
@@ -504,6 +543,8 @@ struct App {
     /// Icon of the notification while it is shown.
     notify_icon: Option<HICON>,
     notify_uid: u32,
+    /// When prayer notifications were last checked (None until the first refresh).
+    last_check: Option<DateTime<Utc>>,
     /// Items appearing on or leaving the strip, and the items of the last render (with the
     /// device as it was, so one that left can still pop out).
     presence: std::collections::HashMap<String, Presence>,
@@ -1104,10 +1145,20 @@ impl App {
         }
     }
 
+    /// Shows a balloon for each prayer whose time has just come. If two are due in one check
+    /// (practically never) the later one replaces the earlier balloon, which is kept simple
+    /// on purpose: only the last is shown.
+    fn notify_prayers(&mut self) {
+        if let Some((title, text)) = prayer_balloons(&mut self.last_check, chrono::Local::now()).pop() {
+            self.notify_info(&title, &text);
+        }
+    }
+
     /// Reads the entries again and draws the strip (at start, on TIMER_POLL, after resume, a
     /// clock change and saved settings). The cached cards are dropped only when an entry
     /// changed (their signatures would no longer match anyway).
     fn refresh(&mut self) {
+        self.notify_prayers();
         let (fresh, lang) = entries();
         if lang != self.lang {
             self.lang = lang;

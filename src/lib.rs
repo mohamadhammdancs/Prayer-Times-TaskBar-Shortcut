@@ -10,6 +10,7 @@ pub mod gui;
 pub mod hijri;
 pub mod i18n;
 pub mod install;
+pub mod notify;
 pub mod prayer;
 pub mod prefs;
 pub mod settings;

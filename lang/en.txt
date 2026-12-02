@@ -130,3 +130,5 @@ v{old} installed - newer than this setup ({version}) = v{old} installed - newer 
 {display} (right) = {display} (right)
 {method} method · Asr {asr} = {method} method · Asr {asr}
 {version} installed - this is the same version = {version} installed - this is the same version
+It's time for {prayer} ({time}) = It's time for {prayer} ({time})
+Sunrise ({time}) = Sunrise ({time})

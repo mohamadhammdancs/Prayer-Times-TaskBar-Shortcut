@@ -130,3 +130,5 @@ v{old} installed - newer than this setup ({version}) = الإصدار v{old} م�
 {display} (right) = {display} (يمينًا)
 {method} method · Asr {asr} = طريقة {method} · العصر {asr}
 {version} installed - this is the same version = {version} مثبّت - وهو الإصدار نفسه
+It's time for {prayer} ({time}) = حان الآن موعد صلاة {prayer} ({time})
+Sunrise ({time}) = الشروق ({time})

@@ -57,7 +57,7 @@ impl Lang {
     }
 }
 
-const DEFAULT_NOTIFY: [bool; 6] = [true, false, true, true, true, true];
+pub const DEFAULT_NOTIFY: [bool; 6] = [true, false, true, true, true, true];
 
 // Value names under the settings key.
 const CITY: &str = "City";

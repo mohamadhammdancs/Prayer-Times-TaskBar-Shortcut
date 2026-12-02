@@ -30,19 +30,19 @@ jobs:
           # (a "-rc1" release would break every client's update check). It must also equal the
           # VERSION file with trailing ".0" parts removed (at least two parts kept), the same
           # rule as install::label_of: VERSION 0.1.0.0 is released as v0.1, 1.2.3.0 as v1.2.3.
-          if ($TAG -cnotmatch '^v[0-9]+(\.[0-9]+)*\z') {
-            Write-Error "Tag '$TAG' must be v followed by digits and dots only (for example v0.1)."
+          if ($env:TAG -cnotmatch '^v[0-9]+(\.[0-9]+)*\z') {
+            Write-Error "Tag '$env:TAG' must be v followed by digits and dots only (for example v0.1)."
             exit 1
           }
           $parts = [System.Collections.Generic.List[string]]((Get-Content VERSION -Raw).Trim().TrimStart('v').Split('.'))
           while ($parts.Count -gt 2 -and $parts[$parts.Count - 1] -eq '0') { $parts.RemoveAt($parts.Count - 1) }
           $expected = $parts -join '.'
-          $version = $TAG.Substring(1)
+          $version = $env:TAG.Substring(1)
           if ($version -cne $expected) {
-            Write-Error "Tag '$TAG' does not match VERSION: expected v$expected."
+            Write-Error "Tag '$env:TAG' does not match VERSION: expected v$expected."
             exit 1
           }
-          Write-Output "Tag $TAG matches VERSION ($expected)."
+          Write-Output "Tag $env:TAG matches VERSION ($expected)."
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -65,7 +65,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          $version = $TAG.Substring(1)
+          $version = $env:TAG.Substring(1)
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\prayerbar.exe dist\PrayerBar.exe
           Copy-Item installer\target\release\PrayerBar-Setup.exe "dist\PrayerBar-Setup-v$version.exe"
@@ -82,6 +82,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          $version = $TAG.Substring(1)
-          gh release create $TAG --title "PrayerBar $TAG" --generate-notes `
+          $version = $env:TAG.Substring(1)
+          gh release create $env:TAG --title "PrayerBar $env:TAG" --generate-notes `
             dist\PrayerBar.exe "dist\PrayerBar-Setup-v$version.exe" dist\SHA256SUMS.txt

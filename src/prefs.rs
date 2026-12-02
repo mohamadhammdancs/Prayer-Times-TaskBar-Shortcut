@@ -5,8 +5,10 @@ use crate::install::{HKCU, create};
 use crate::prayer::{AsrMethod, CalcMethod, default_method};
 use crate::util::{reg_get_dword, reg_get_string};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The language of the user interface (`i18n`): English or Arabic.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Lang {
+    #[default]
     En,
     Ar,
 }

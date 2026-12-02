@@ -187,9 +187,9 @@ impl Ui {
             let progress = |f: f32, t: &str| target.post(WM_WORK, Work::Progress(f, t.to_string()));
             let r = setup::uninstall(&ed, &log, &st, purge, &progress).map(|_| {
                 if purge {
-                    tr("PrayerBar was removed, with its settings and battery history.")
+                    tr("PrayerBar was removed, with its settings and data.")
                 } else {
-                    tr("PrayerBar was removed. Your settings and battery history were kept for a later install.")
+                    tr("PrayerBar was removed. Your settings and data were kept for a later install.")
                 }
             });
             target.post(WM_WORK, Work::Finished(r));
@@ -457,7 +457,7 @@ impl Ui {
             '\u{E81C}',
             t.accent,
             &tr("Other versions"),
-            &tr("Install any release, also an older one. Settings and battery history are kept."),
+            &tr("Install any release, also an older one. Settings and data are kept."),
         );
         let list_h = self.footer_y(h) - y - self.px(16.0);
         b.card(p as f32, y as f32, (w - 2 * p) as f32, list_h as f32, 8.0 * self.s, t.card, t.stroke);
@@ -552,11 +552,11 @@ impl Ui {
         b.text(&text, nf, t.dim, rect(p, y, w - 2 * p, self.px(62.0)), DT_LEFT | DT_WORDBREAK);
         y += self.px(76.0);
         let purge = self.purge;
-        self.checkbox(b, p + self.px(4.0), y, w - 2 * p - self.px(40.0), &tr("Also remove my settings and battery history"), purge, ID_PURGE);
+        self.checkbox(b, p + self.px(4.0), y, w - 2 * p - self.px(40.0), &tr("Also remove my settings and data"), purge, ID_PURGE);
         y += self.px(30.0);
         let lf = self.fonts.get(self.px(12.0), 400, Face::Text);
         let note = if purge {
-            tr("Warning levels, device names, options and the 7-day history are deleted for good.")
+            tr("Your city, prayer settings and options are deleted for good.")
         } else {
             tr("They stay, so a later install picks them up again (a few kilobytes).")
         };

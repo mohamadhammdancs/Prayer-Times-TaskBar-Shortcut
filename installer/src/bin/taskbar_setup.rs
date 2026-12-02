@@ -13,7 +13,7 @@ fn main() {
     let ed = prayerbar::install::TASKBAR;
     let o = setup::parse_opts(std::env::args().skip(1));
     // The language chosen in the program, else Windows' own.
-    prayerbar::i18n::set_language(&prayerbar::util::reg_get_string(ed.settings_key, "Language").unwrap_or_default());
+    prayerbar::i18n::set_lang(prayerbar::prefs::load(ed.settings_key).language);
     let code = if o.silent { setup::run_silent(&ed, PAYLOAD, &o) } else { window::run(ed, PAYLOAD, &o) };
     std::process::exit(code);
 }

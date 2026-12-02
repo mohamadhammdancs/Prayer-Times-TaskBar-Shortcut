@@ -5,7 +5,7 @@
 //!
 //! Command line: /install | /update | /uninstall, /S (silent), /autostart=yes|no,
 //! /desktop=yes|no, /nolaunch, /nonotify (no "Update finished" message from the updated program),
-//! /purge (uninstall: also remove settings and battery history), /versions (open the version list).
+//! /purge (uninstall: also remove settings and data), /versions (open the version list).
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -295,7 +295,7 @@ pub fn launch(ed: &Edition, log: &Log, exe: &Path) {
 
 // ---- install / update / reinstall / downgrade --------------------------------------------------
 
-/// Installs the program in this setup. Settings, names, warning levels and the battery history
+/// Installs the program in this setup. The settings and data
 /// are never touched (they live in the settings key and the data folder, not the program folder).
 pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices, progress: Progress) -> Result<Vec<String>, String> {
     let mut created = Vec::new();
@@ -475,7 +475,7 @@ const INSTALL_VALUES: [&str; 4] = ["InstallLocation", "Version", "InstalledOn", 
 
 
 /// Uninstalls: stops the program, removes its files, shortcuts, autostart and the Settings > Apps
-/// entry. Settings (warning levels, names, options) and the battery history stay unless `purge`:
+/// entry. The settings and data stay unless `purge`:
 /// the user decides that in the uninstall window (or with /purge). Errors are collected and
 /// reported; whatever can be removed still is.
 pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Progress) -> Result<Vec<String>, String> {
@@ -509,7 +509,7 @@ pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Pro
     remove_dir_if_empty(log, &st.dir, &mut removed);
     remove_dir_if_empty(log, &Edition::root_dir(), &mut removed);
 
-    progress(0.75, &if purge { tr("Removing settings and battery history") } else { tr("Keeping your settings and battery history") });
+    progress(0.75, &if purge { tr("Removing settings and data") } else { tr("Keeping your settings and data") });
     if purge {
         if inst::open(HKCU, ed.settings_key, false).is_some() && inst::delete_tree(HKCU, ed.settings_key) {
             log.ok(format!("Deleted HKCU\\{}", ed.settings_key));
@@ -533,7 +533,7 @@ pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Pro
         for v in INSTALL_VALUES {
             k.delete_value(v);
         }
-        log.info(format!("Kept HKCU\\{} and {} (settings and battery history)", ed.settings_key, prayerbar::util::data_dir(ed.short).display()));
+        log.info(format!("Kept HKCU\\{} and {} (settings and data)", ed.settings_key, prayerbar::util::data_dir(ed.short).display()));
         drop(k);
         // Nothing of the user's left: no empty key behind.
         if inst::open(HKCU, ed.settings_key, false).is_some_and(|k| k.values().is_empty()) {

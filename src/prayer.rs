@@ -3,6 +3,7 @@
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use salah::prelude::*;
 use salah::HighLatitudeRule;
+use crate::i18n::n_;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Slot {
@@ -82,22 +83,22 @@ impl CalcMethod {
     pub fn from_key(s: &str) -> Option<CalcMethod> {
         CalcMethod::ALL.into_iter().find(|m| m.key() == s)
     }
-    /// English name shown to the user.
+    /// English name shown to the user (translated with `tr`).
     pub fn label(self) -> &'static str {
         match self {
-            CalcMethod::Jordan => "Jordan (Awqaf)",
-            CalcMethod::Dubai => "Dubai (IACAD)",
-            CalcMethod::UmmAlQura => "Umm al-Qura",
-            CalcMethod::Egyptian => "Egyptian General Authority",
-            CalcMethod::Karachi => "Karachi (Islamic Sciences)",
-            CalcMethod::Turkey => "Turkey (Diyanet)",
-            CalcMethod::MuslimWorldLeague => "Muslim World League",
-            CalcMethod::NorthAmerica => "ISNA (North America)",
-            CalcMethod::Kuwait => "Kuwait",
-            CalcMethod::Qatar => "Qatar",
-            CalcMethod::Singapore => "Singapore (MUIS)",
-            CalcMethod::Tehran => "Tehran",
-            CalcMethod::MoonsightingCommittee => "Moonsighting Committee",
+            CalcMethod::Jordan => n_("Jordan (Awqaf)"),
+            CalcMethod::Dubai => n_("Dubai (IACAD)"),
+            CalcMethod::UmmAlQura => n_("Umm al-Qura"),
+            CalcMethod::Egyptian => n_("Egyptian General Authority"),
+            CalcMethod::Karachi => n_("Karachi (Islamic Sciences)"),
+            CalcMethod::Turkey => n_("Turkey (Diyanet)"),
+            CalcMethod::MuslimWorldLeague => n_("Muslim World League"),
+            CalcMethod::NorthAmerica => n_("ISNA (North America)"),
+            CalcMethod::Kuwait => n_("Kuwait"),
+            CalcMethod::Qatar => n_("Qatar"),
+            CalcMethod::Singapore => n_("Singapore (MUIS)"),
+            CalcMethod::Tehran => n_("Tehran"),
+            CalcMethod::MoonsightingCommittee => n_("Moonsighting Committee"),
         }
     }
 }
@@ -121,8 +122,8 @@ impl AsrMethod {
     /// English name shown to the user ("Asr standard").
     pub fn label(self) -> &'static str {
         match self {
-            AsrMethod::Standard => "standard",
-            AsrMethod::Hanafi => "Hanafi",
+            AsrMethod::Standard => n_("standard"),
+            AsrMethod::Hanafi => n_("Hanafi"),
         }
     }
 }

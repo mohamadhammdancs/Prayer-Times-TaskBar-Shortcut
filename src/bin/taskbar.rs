@@ -18,7 +18,7 @@ use prayerbar::cardfx::{BlurScratch, CardBg, CardContent, Layer, compose_card};
 use prayerbar::i18n::{n_, tr, trf};
 use prayerbar::ui::{self, rgb, split};
 use prayerbar::DeviceStatus;
-use prayerbar::prefs::PrayerPrefs;
+use prayerbar::prefs::{Lang, PrayerPrefs};
 use chrono::{DateTime, Local, NaiveDate, Offset, TimeZone, Utc};
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -274,9 +274,10 @@ mod prof {
     }
 }
 
-/// The entries the strip shows: the next prayer.
-fn entries() -> Vec<DeviceStatus> {
-    vec![prayer_entry(&prayerbar::prefs::load(SETTINGS_KEY), chrono::Local::now())]
+/// The entries the strip shows (the next prayer), and the language they are in.
+fn entries() -> (Vec<DeviceStatus>, Lang) {
+    let prefs = prayerbar::prefs::load(SETTINGS_KEY);
+    (vec![prayer_entry(&prefs, chrono::Local::now())], prefs.language)
 }
 
 fn prayer_entry(p: &PrayerPrefs, now: DateTime<Local>) -> DeviceStatus {
@@ -285,20 +286,21 @@ fn prayer_entry(p: &PrayerPrefs, now: DateTime<Local>) -> DeviceStatus {
 
 /// The prayer entry at `now` in `now`'s time zone: the city, the countdown to the next prayer
 /// ("Asr 1h 12m"), today's six times as card rows ("<1|0>\t<en>\t<time>\t<ar>", 1 = the next
-/// prayer) and the method as the card's footer. Without a city it asks for one; where no times
-/// can be given (polar day or night) it says so.
+/// prayer) and the method as the card's footer, in the prefs' language. Without a city it asks
+/// for one; where no times can be given (polar day or night) it says so.
 fn prayer_entry_at<Tz: TimeZone>(p: &PrayerPrefs, now: DateTime<Tz>) -> DeviceStatus
 where
     Tz::Offset: std::fmt::Display,
 {
-    use prayerbar::prayer::{countdown_text, day_times, next_slot};
+    use prayerbar::prayer::{day_times, next_slot};
+    let lang = p.language;
     let mut e = DeviceStatus { key: "prayer:next".into(), name: "PrayerBar".into(), percent: -1, ..Default::default() };
     let (Some(city), Some((method, asr))) = (p.city.as_ref(), p.effective()) else {
-        e.level_text = "Set city".into();
+        e.level_text = lang.tr("Set city");
         return e;
     };
     e.name = city.name.clone();
-    e.via = format!("{} method · Asr {}", method.label(), asr.label());
+    e.via = lang.trf("{method} method · Asr {asr}", &[("method", &lang.tr(method.label())), ("asr", &lang.tr(asr.label()))]);
     let tz = now.timezone();
     let today = now.date_naive();
     // The UTC offset of a local day (taken at its noon, so DST changes at night do not matter).
@@ -309,24 +311,42 @@ where
     };
     let times = |d: NaiveDate| day_times(city.lat, city.lon, d, offset_min(d), method, asr, prayerbar::hijri::is_ramadan(d));
     let (Some(t1), Some(t2)) = (times(today), today.succ_opt().and_then(times)) else {
-        e.level_text = "No times".into();
+        e.level_text = lang.tr("No times");
         return e;
     };
     let now_utc = now.with_timezone(&Utc);
     let (slot, at) = next_slot(now_utc, &t1, &t2);
     let minutes = ((at - now_utc).num_seconds() + 59) / 60;
-    e.level_text = countdown_text(slot, minutes);
+    e.level_text = lang.countdown(slot, minutes);
     let fmt = if p.clock24 { "%H:%M" } else { "%-I:%M %p" };
     e.detail = t1
         .times
         .iter()
         .map(|(s, t)| {
             let next = *s == slot && *t == at;
-            format!("{}\t{}\t{}\t{}", if next { "1" } else { "0" }, s.en(), t.with_timezone(&tz).format(fmt), s.ar())
+            let mut time = t.with_timezone(&tz).format(fmt).to_string();
+            if lang == Lang::Ar {
+                // Western digits in both languages; AM / PM as Arabic apps write them.
+                time = time.replace("AM", "ص").replace("PM", "م");
+            }
+            format!("{}\t{}\t{}\t{}", if next { "1" } else { "0" }, s.en(), time, s.ar())
         })
         .collect::<Vec<_>>()
         .join("\n");
     e
+}
+
+/// Left edge of a card line `width` wide: at the padding, or right-aligned right to left.
+fn card_start_x(rtl: bool, w: i32, pad: i32, width: i32) -> i32 {
+    if rtl { w - pad - width } else { pad }
+}
+
+/// Left edges of a card row's English name, time and Arabic name (`time`, `ar`: their widths) on a
+/// card `w` wide with padding `pad`; the time column is `col` from the first name's side. Right to
+/// left the row is mirrored: the Arabic name on the right, the time ending `col` from the right
+/// edge, the English name on the left.
+fn card_row_x(rtl: bool, w: i32, pad: i32, col: i32, time: i32, ar: i32) -> [i32; 3] {
+    if rtl { [pad, w - pad - col - time, w - pad - ar] } else { [pad, pad + col, w - pad - ar] }
 }
 
 /// A notification-area icon to show: entry key, text in the icon, colour, level, tooltip.
@@ -439,6 +459,10 @@ struct App {
     rooms: RefCell<HashMap<isize, bool>>,
     /// No taskbar the widget is shown on has room: the levels are notification-area icons.
     crowded: bool,
+    /// "Not enough room on the taskbar" was said (once per start).
+    crowded_said: bool,
+    /// The language of the card (set from the prefs on every refresh).
+    lang: Lang,
     /// Consecutive ticks with the opposite room answer, before switching modes (#609).
     crowded_ticks: u32,
     /// Since when the main widget has had no room.
@@ -1080,7 +1104,11 @@ impl App {
     /// clock change and saved settings). The cached cards are dropped only when an entry
     /// changed (their signatures would no longer match anyway).
     fn refresh(&mut self) {
-        let fresh = entries();
+        let (fresh, lang) = entries();
+        if lang != self.lang {
+            self.lang = lang;
+            self.card_cache.clear();
+        }
         let same = fresh.len() == self.devices.len()
             && fresh.iter().zip(&self.devices).all(|(a, b)| {
                 (&a.key, &a.name, a.percent, &a.level_text, &a.detail, &a.via) == (&b.key, &b.name, b.percent, &b.level_text, &b.detail, &b.via)
@@ -1878,6 +1906,9 @@ impl App {
         self.crowded_ticks = 0;
         self.crowded = crowded;
         dbg_log(&format!("not enough room on the taskbar: {crowded}"));
+        if crowded_notice(&mut self.crowded_said, crowded) {
+            self.notify_info(&tr(CROWDED_TITLE), &tr(CROWDED_TEXT));
+        }
         if crowded {
             self.sync_tray();
         } else if !self.fallback {
@@ -2730,7 +2761,19 @@ impl App {
 
     /// What the card of `d` shows: when this changes, the card is drawn again.
     fn card_signature(&self, d: &DeviceStatus) -> u64 {
-        let text = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}", d.key, d.name, d.percent, d.level_text, d.detail, d.via, self.light, self.grey_card, self.scale().to_bits());
+        let text = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
+            d.key,
+            d.name,
+            d.percent,
+            d.level_text,
+            d.detail,
+            d.via,
+            self.light,
+            self.grey_card,
+            self.scale().to_bits(),
+            self.lang
+        );
         prayerbar::util::fnv1a(&text) as u64
     }
 
@@ -2753,13 +2796,15 @@ impl App {
 
     /// Draws the content of the card for one entry on a transparent canvas: the city, the
     /// countdown large in the accent colour, one row per prayer (the next one in the accent
-    /// colour, its Arabic name on the right) and the method as the footer. The rounded
+    /// colour) and the method as the footer. English: name, time, Arabic name dim on the right.
+    /// Arabic: mirrored, right-aligned, the Arabic name first on the right. The rounded
     /// background is drawn per frame, so it can glide and stretch from one card to the next.
     fn render_card(&mut self, d: &DeviceStatus) -> (i32, i32, Vec<u32>) {
         self.ensure_fonts();
         let s = self.scale();
         let px = |v: f32| (v * s).round() as i32;
         let light = self.light;
+        let rtl = self.lang.rtl();
         let fg = if light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
         let dim = if light { rgb(96, 96, 96) } else { rgb(170, 170, 170) };
         let accent = if light { rgb(16, 124, 16) } else { rgb(108, 203, 95) };
@@ -2768,10 +2813,13 @@ impl App {
         let (w, pad) = (px(300.0), px(16.0));
         let tall = px(340.0);
         let mut cv = Canvas { w, h: tall, px: vec![0; (w * tall) as usize] };
+        let start = |m: &Mask| card_start_x(rtl, w, pad, m.w);
         let mut y = pad;
-        cv.draw(&mask(&d.name, name_f, light), pad, y, fg, 255);
+        let name = mask(&d.name, name_f, light);
+        cv.draw(&name, start(&name), y, fg, 255);
         y += px(30.0);
-        cv.draw(&mask(&d.level(), big_f, light), pad, y, accent, 255);
+        let level = mask(&d.level(), big_f, light);
+        cv.draw(&level, start(&level), y, accent, 255);
         y += px(46.0);
         for line in d.detail.lines() {
             let f: Vec<&str> = line.split('\t').collect();
@@ -2780,15 +2828,18 @@ impl App {
             }
             let next = f[0] == "1";
             let c = if next { accent } else { fg };
-            cv.draw(&mask(f[1], small_f, light), pad, y, c, 255);
-            cv.draw(&mask(f[2], small_f, light), pad + px(110.0), y, c, 255);
-            let ar = mask(f[3], small_f, light);
-            cv.draw(&ar, w - pad - ar.w, y, if next { accent } else { dim }, 255);
+            let second = if next { accent } else { dim };
+            let (en, time, ar) = (mask(f[1], small_f, light), mask(f[2], small_f, light), mask(f[3], small_f, light));
+            let [en_x, time_x, ar_x] = card_row_x(rtl, w, pad, px(110.0), time.w, ar.w);
+            cv.draw(&en, en_x, y, if rtl { second } else { c }, 255);
+            cv.draw(&time, time_x, y, c, 255);
+            cv.draw(&ar, ar_x, y, if rtl { c } else { second }, 255);
             y += px(22.0);
         }
         if !d.via.is_empty() {
             y += px(8.0);
-            cv.draw(&mask(&d.via, small_f, light), pad, y, dim, 255);
+            let via = mask(&d.via, small_f, light);
+            cv.draw(&via, start(&via), y, dim, 255);
             y += px(14.0);
         }
         let h = (y + px(16.0)).min(tall);
@@ -3262,7 +3313,7 @@ impl App {
 
 /// A check or download is running (the menu item is greyed out meanwhile).
 static UPDATE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-const UPDATE_TITLE: &str = "PrayerBar - Check for updates";
+const UPDATE_TITLE: &str = n_("PrayerBar - Check for updates");
 
 /// The running check was started automatically: only "a new update is available" is shown.
 static UPDATE_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3307,7 +3358,9 @@ fn auto_check(main: HWND) {
 fn message(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe {
         let _ = SetForegroundWindow(owner);
-        MessageBoxW(Some(owner), &windows::core::HSTRING::from(text), &windows::core::HSTRING::from(tr(UPDATE_TITLE)), style | MB_SETFOREGROUND | MB_TOPMOST)
+        // Arabic: right-aligned, read right to left.
+        let rtl = if prayerbar::i18n::lang().rtl() { MB_RTLREADING | MB_RIGHT } else { MESSAGEBOX_STYLE(0) };
+        MessageBoxW(Some(owner), &windows::core::HSTRING::from(text), &windows::core::HSTRING::from(tr(UPDATE_TITLE)), style | rtl | MB_SETFOREGROUND | MB_TOPMOST)
     }
 }
 
@@ -3471,11 +3524,6 @@ fn watch_memory() {
             }
         }
     });
-}
-
-/// The language chosen in the menu: a language code, or "" for Windows' language.
-fn language_choice() -> String {
-    prayerbar::util::reg_get_string(SETTINGS_KEY, "Language").unwrap_or_default()
 }
 
 /// Check for updates when PrayerBar starts (default off).
@@ -3944,9 +3992,9 @@ unsafe fn show_menu(from: Option<HWND>) {
 
 /// About PrayerBar: name, version, licence and credits.
 fn show_about(owner: HWND) {
-    let text = format!(
-        "PrayerBar {}\n\nPrayer times on the Windows taskbar.\n\nLicence: GPL-3.0-or-later.\n\nBased on BatteryHub by ferloom (github.com/ferloom/Wireless-Device-Battery-Monitor).\nCity data: GeoNames (geonames.org), CC BY 4.0.",
-        prayerbar::install::VERSION
+    let text = trf(
+        "PrayerBar {version}\n\nPrayer times on the Windows taskbar.\n\nLicence: GPL-3.0-or-later.\n\nBased on BatteryHub by ferloom (github.com/ferloom/Wireless-Device-Battery-Monitor).\nCity data: GeoNames (geonames.org), CC BY 4.0.",
+        &[("version", prayerbar::install::VERSION)],
     );
     message(owner, &text, MB_OK | MB_ICONINFORMATION);
 }
@@ -4045,9 +4093,19 @@ fn glide_ease(t0: Instant) -> f32 {
 
 
 /// Said when a copy on another monitor has no room.
-const SHORT_ROOM_TEXT: &str = n_(
-    "The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position."
-);
+const SHORT_ROOM_TEXT: &str = n_("PrayerBar is hidden on that taskbar until there is room again.");
+
+/// Said once per start when no taskbar has room: title, text.
+const CROWDED_TITLE: &str = n_("Not enough room on the taskbar");
+const CROWDED_TEXT: &str = n_("PrayerBar shows the next prayer as an icon in the notification area until there is room on the taskbar again.");
+
+/// Whether to say "Not enough room on the taskbar" now that the room answer settled on `crowded`:
+/// the first time in this run only.
+fn crowded_notice(said: &mut bool, crowded: bool) -> bool {
+    let say = crowded && !*said;
+    *said |= say;
+    say
+}
 
 // ---- window procedures -------------------------------------------------------------------------
 
@@ -4588,6 +4646,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let current = prayerbar::prefs::load(SETTINGS_KEY);
                 if let Some(new) = prayerbar::settings_window::show(hwnd, &current, opened) {
                     prayerbar::prefs::save(SETTINGS_KEY, &new);
+                    prayerbar::i18n::set_lang(new.language);
                     // The strip and the card show the new city / method / clock at once. Not
                     // after Exit was chosen while the window was open: the main window (and the
                     // dialog it owned) is gone then.
@@ -4672,7 +4731,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 fn main() {
     unsafe {
-        prayerbar::i18n::set_language(&language_choice());
+        // The language of the settings (PrayerPrefs.language), else Windows' own.
+        prayerbar::i18n::set_lang(prayerbar::prefs::load(SETTINGS_KEY).language);
         // `--releases`: the Help menu's list, fetched in a process that ends right after.
         if std::env::args().any(|a| a == "--releases") {
             fetch_releases();
@@ -4832,6 +4892,95 @@ mod tests {
         let e12 = prayer_entry_at(&p12, at(2026, 12, 2, 14, 0));
         let asr = e12.detail.lines().nth(3).unwrap().split(TAB).nth(2).unwrap().to_string();
         assert_eq!(asr, "3:13 PM");
+    }
+
+    #[test]
+    fn entry_in_arabic() {
+        let ar = PrayerPrefs { language: Lang::Ar, ..amman() };
+        let e = prayer_entry_at(&ar, at(2026, 12, 2, 14, 0));
+        // Arabic words, Western digits.
+        assert_eq!(e.level_text, "العصر 1س 13د");
+        assert!(e.via.contains("الأردن"), "{}", e.via);
+        assert!(e.via.starts_with("طريقة"), "{}", e.via);
+        // The rows keep both names; the time stays in Western digits.
+        let row: Vec<&str> = e.detail.lines().nth(3).unwrap().split(TAB).collect();
+        assert_eq!((row[1], row[2], row[3]), ("Asr", "15:13", "العصر"));
+        let p12 = PrayerPrefs { clock24: false, ..ar.clone() };
+        let e12 = prayer_entry_at(&p12, at(2026, 12, 2, 14, 0));
+        assert_eq!(e12.detail.lines().nth(3).unwrap().split(TAB).nth(2), Some("3:13 م"));
+        // Under an hour.
+        assert_eq!(prayer_entry_at(&ar, at(2026, 12, 2, 14, 50)).level_text, "العصر 23د");
+        let none = prayer_entry_at(&PrayerPrefs { city: None, ..ar }, at(2026, 12, 2, 14, 0));
+        assert_eq!(none.level_text, "اختر المدينة");
+    }
+
+    #[test]
+    fn card_rows_mirror_in_arabic() {
+        // 300 wide, padding 16, time column 110; time 40 wide, Arabic name 30 wide.
+        assert_eq!(card_row_x(false, 300, 16, 110, 40, 30), [16, 126, 254]);
+        // Right to left: Arabic name on the right edge, the time ending 110 from it, English left.
+        assert_eq!(card_row_x(true, 300, 16, 110, 40, 30), [16, 134, 254]);
+        assert_eq!(card_start_x(false, 300, 16, 50), 16);
+        assert_eq!(card_start_x(true, 300, 16, 50), 234);
+    }
+
+    /// The card drawn off screen (dark theme): English starts its lines at the left padding, Arabic
+    /// ends them at the right padding. In a row, English shows the English name bright on the left
+    /// and the Arabic name dim on the right; Arabic the other way round.
+    #[test]
+    fn card_renders_right_to_left_in_arabic() {
+        let d = DeviceStatus {
+            key: "prayer:next".into(),
+            name: "Amman".into(),
+            level_text: "Asr 1h 12m".into(),
+            detail: "0\tAsr\t15:13\tالعصر".into(),
+            ..Default::default()
+        };
+        // Ink of the rows from..to: leftmost and rightmost column.
+        let ink = |w: i32, px: &[u32], from: i32, to: i32| {
+            let (mut lo, mut hi) = (i32::MAX, -1);
+            for y in from..to {
+                for x in 0..w {
+                    if px[(y * w + x) as usize] >> 24 > 128 {
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                    }
+                }
+            }
+            (lo, hi)
+        };
+        // Brightest red channel in columns x0..x1 of the rows from..to (255: white, 170: dim).
+        let bright = |w: i32, px: &[u32], from: i32, to: i32, x0: i32, x1: i32| {
+            (from..to).flat_map(|y| (x0..x1).map(move |x| (y * w + x) as usize)).map(|i| (px[i] >> 16) & 0xFF).max().unwrap_or(0)
+        };
+        for lang in [Lang::En, Lang::Ar] {
+            let mut app = App { lang, ..Default::default() };
+            let (w, h, px) = app.render_card(&d);
+            assert_eq!((w, px.len()), (300, (w * h) as usize));
+            // City name: y 16 to 40. Row of Asr: y 92 to 110.
+            let (lo, hi) = ink(w, &px, 16, 40);
+            let (row_lo, row_hi) = ink(w, &px, 92, 110);
+            assert!(row_hi > 270 && row_lo < 30, "{lang:?}: row ink {row_lo}..{row_hi}");
+            let (left, right) = (bright(w, &px, 92, 110, 0, 60), bright(w, &px, 92, 110, 240, 300));
+            if lang == Lang::Ar {
+                assert!(hi >= 280 && lo > 150, "Arabic: name right-aligned, ink {lo}..{hi}");
+                assert!(right > 230 && left < 200, "Arabic: Arabic name bright on the right ({left} / {right})");
+            } else {
+                assert!(lo <= 20 && hi < 150, "English: name left-aligned, ink {lo}..{hi}");
+                assert!(left > 230 && right < 200, "English: English name bright on the left ({left} / {right})");
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_notice_once_per_start() {
+        let mut said = false;
+        assert!(!crowded_notice(&mut said, false));
+        assert!(crowded_notice(&mut said, true));
+        assert!(!crowded_notice(&mut said, false));
+        assert!(!crowded_notice(&mut said, true), "said once per start");
+        assert_eq!(tr(CROWDED_TITLE), "Not enough room on the taskbar");
+        assert!(!Lang::Ar.tr(CROWDED_TEXT).is_empty() && Lang::Ar.tr(CROWDED_TEXT) != CROWDED_TEXT);
     }
 
     #[test]

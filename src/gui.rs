@@ -358,6 +358,14 @@ impl Buffer {
         }
     }
 
+    /// `blit` that keeps the picture as drawn on a right-to-left (mirrored) DC too, where a plain
+    /// BitBlt would flip it, text included. The caller lays it out right to left itself.
+    pub fn blit_unmirrored(&self, hdc: HDC) {
+        unsafe {
+            let _ = BitBlt(hdc, 0, 0, self.w, self.h, Some(self.dc), 0, 0, ROP_CODE(SRCCOPY.0 | NOMIRRORBITMAP.0));
+        }
+    }
+
     // -- shapes (coordinates in px) --
 
     fn put(&mut self, x: i32, y: i32, c: u32, a: f32) {

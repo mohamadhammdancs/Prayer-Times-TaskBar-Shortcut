@@ -16,6 +16,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::cities::{self, City};
 use crate::gui::{self, Buffer, Fonts, Theme, rect};
+use crate::i18n::n_;
 use crate::install::{HKCU, TASKBAR, create};
 use crate::prayer::{AsrMethod, CalcMethod, Slot, default_method};
 use crate::prefs::{Lang, PrayerPrefs, SavedCity};
@@ -40,20 +41,20 @@ const AUTO_UPDATE: u16 = 122;
 const MAX_RESULTS: usize = 20;
 /// Registry value of "Check for updates when PrayerBar starts" (read by the taskbar at start).
 const AUTO_UPDATE_VALUE: &str = "AutoCheckUpdates";
-const ASR_CHOICES: [&str; 3] = ["Automatic", "Standard", "Hanafi"];
+const ASR_CHOICES: [&str; 3] = [n_("Automatic"), n_("Standard"), n_("Hanafi")];
 const LANGUAGES: [&str; 2] = ["English", "العربية"];
 
 /// One settings window at a time.
 static OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Name of a calculation method as the settings window lists it.
-pub fn method_label(m: CalcMethod) -> &'static str {
-    m.label()
+pub fn method_label(lang: Lang, m: CalcMethod) -> String {
+    lang.tr(m.label())
 }
 
 /// First entry of the method list: automatic, naming the method `country` gets.
-pub fn auto_label(country: &str) -> String {
-    format!("Automatic ({})", method_label(default_method(country).0))
+pub fn auto_label(lang: Lang, country: &str) -> String {
+    lang.trf("Automatic ({method})", &[("method", &method_label(lang, default_method(country).0))])
 }
 
 /// "Amman, JO".
@@ -88,6 +89,8 @@ pub enum Opened {
 /// are borrowed only for short spans that make no such call.
 struct State {
     opened: Opened,
+    /// The language the window is in (the saved one; a new choice applies after Save).
+    lang: Lang,
     theme: Theme,
     bg: HBRUSH,
     card: HBRUSH,
@@ -121,6 +124,7 @@ impl State {
         let (bg, card) = unsafe { (CreateSolidBrush(theme.bg), CreateSolidBrush(theme.card)) };
         State {
             opened,
+            lang: current.language,
             theme,
             bg,
             card,
@@ -158,7 +162,7 @@ pub fn show(owner: HWND, current: &PrayerPrefs, opened: Opened) -> Option<Prayer
     let autostart = ui::autostart_enabled(run_value());
     let auto_update = reg_get_dword(TASKBAR.settings_key, AUTO_UPDATE_VALUE).unwrap_or(0) != 0;
     let state = State::new(current, autostart, auto_update, opened);
-    let template = template(true);
+    let template = template(true, current.language);
     unsafe {
         DialogBoxIndirectParamW(
             GetModuleHandleW(None).ok().map(Into::into),
@@ -240,16 +244,17 @@ fn init(hwnd: HWND, s: &State) {
         let d = s.data.borrow();
         (d.current.clone(), d.autostart, d.auto_update, d.city.clone())
     };
+    let lang = s.lang;
     // Entry 0 is "Automatic (…)" (its text set by show_city), then every method.
-    add_string(hwnd, METHOD, CB_ADDSTRING, "Automatic");
+    add_string(hwnd, METHOD, CB_ADDSTRING, &lang.tr("Automatic"));
     for m in CalcMethod::ALL {
-        add_string(hwnd, METHOD, CB_ADDSTRING, method_label(m));
+        add_string(hwnd, METHOD, CB_ADDSTRING, &method_label(lang, m));
     }
     let method = current.method.and_then(|m| CalcMethod::ALL.iter().position(|x| *x == m)).map_or(0, |i| i + 1);
     send(hwnd, METHOD, CB_SETCURSEL, method, 0);
-    show_city(hwnd, city.as_ref());
+    show_city(hwnd, lang, city.as_ref());
     for label in ASR_CHOICES {
-        add_string(hwnd, ASR, CB_ADDSTRING, label);
+        add_string(hwnd, ASR, CB_ADDSTRING, &lang.tr(label));
     }
     let asr = match current.asr {
         None => 0,
@@ -267,15 +272,15 @@ fn init(hwnd: HWND, s: &State) {
     check(hwnd, CLOCK24, current.clock24);
     check(hwnd, AUTOSTART, autostart);
     check(hwnd, AUTO_UPDATE, auto_update);
-    let cue = wide("Search for a city");
+    let cue = wide(&lang.tr("Search for a city"));
     send(hwnd, CITY_EDIT, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
 }
 
 /// The chosen city's label and the method list's "Automatic (…)" entry for its country.
-fn show_city(hwnd: HWND, city: Option<&SavedCity>) {
+fn show_city(hwnd: HWND, lang: Lang, city: Option<&SavedCity>) {
     let (now, auto) = match city {
-        Some(c) => (city_label(&c.name, &c.country), auto_label(&c.country)),
-        None => ("No city chosen".to_string(), "Automatic".to_string()),
+        Some(c) => (city_label(&c.name, &c.country), auto_label(lang, &c.country)),
+        None => (lang.tr("No city chosen"), lang.tr("Automatic")),
     };
     set_text(hwnd, CITY_NOW, &now);
     let sel = send(hwnd, METHOD, CB_GETCURSEL, 0, 0);
@@ -305,7 +310,7 @@ fn pick(hwnd: HWND, s: &State) {
         d.city = Some(SavedCity { name: c.name.to_string(), country: c.country.to_string(), lat: c.lat, lon: c.lon });
         d.city.clone()
     };
-    show_city(hwnd, city.as_ref());
+    show_city(hwnd, s.lang, city.as_ref());
 }
 
 /// What the controls say now.
@@ -366,28 +371,34 @@ impl State {
         let Some(mut buffer) = Buffer::new(width, height) else { return false };
         let t = self.theme;
         buffer.clear(t.bg);
+        // Right to left (Arabic) the control's DC is mirrored: the picture is laid out right to
+        // left here and shown unmirrored, so its text is not flipped.
+        let rtl = unsafe { GetLayout(dc) } & LAYOUT_RTL.0 != 0;
         if is_check(id) {
             let on = checked(hwnd, id);
             let side = px(16.0) as f32;
             let top = ((height as f32 - side) / 2.0).round();
             let inset = px(2.0) as f32;
+            let [ring, box_x, label_x] = check_layout(rtl, width, side, inset, px(25.0));
             if focused {
-                buffer.card(0.0, top - inset, side + 2.0 * inset, side + 2.0 * inset, 6.0 * scale, t.bg, t.accent);
+                buffer.card(ring, top - inset, side + 2.0 * inset, side + 2.0 * inset, 6.0 * scale, t.bg, t.accent);
             }
             if on {
-                buffer.rrect(inset, top, side, side, 4.0 * scale, t.accent, 1.0);
+                buffer.rrect(box_x, top, side, side, 4.0 * scale, t.accent, 1.0);
                 // Short borrows of the fonts: only GDI calls while they are held (no messages).
                 let Ok(mut fonts) = self.fonts.try_borrow_mut() else { return false };
                 let icon = fonts.get(px(11.0), 400, gui::Face::Icons);
-                buffer.text("\u{E73E}", icon, t.on_accent, rect(inset as i32, top as i32, side as i32, side as i32), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                buffer.text("\u{E73E}", icon, t.on_accent, rect(box_x as i32, top as i32, side as i32, side as i32), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
                 let fill = if hot { t.card_hover } else { t.card };
-                buffer.card(inset, top, side, side, 4.0 * scale, fill, t.faint);
+                buffer.card(box_x, top, side, side, 4.0 * scale, fill, t.faint);
             }
             // The dialog's own font (scaled by Windows with the DPI).
             let font = HFONT(unsafe { SendMessageW(hwnd, WM_GETFONT, None, None) }.0 as *mut _);
             let label = text_of(hwnd, id);
-            buffer.text(&label, font, t.text, rect(px(25.0), 0, width - px(25.0), height), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            let align = if rtl { DT_RIGHT | DT_RTLREADING } else { DT_LEFT };
+            let area = rect(label_x as i32, 0, width - px(25.0), height);
+            buffer.text(&label, font, t.text, area, align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         } else {
             let face = if focused {
                 buffer.card(0.0, 0.0, width as f32, height as f32, 6.0 * scale, t.bg, t.accent);
@@ -396,11 +407,11 @@ impl State {
             } else {
                 area
             };
-            let label = if id == SAVE { "Save" } else { "Cancel" };
+            let label = text_of(hwnd, id); // "Save" / "Cancel" in the window's language
             let Ok(mut fonts) = self.fonts.try_borrow_mut() else { return false };
-            gui::button(&mut buffer, &mut fonts, &t, scale, face, label, id == SAVE, u8::from(hot) as f32, true);
+            gui::button(&mut buffer, &mut fonts, &t, scale, face, &label, id == SAVE, u8::from(hot) as f32, true);
         }
-        buffer.blit(dc);
+        buffer.blit_unmirrored(dc);
         true
     }
 }
@@ -503,7 +514,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_COMMAND if id == SAVE => {
                 let city = s.data.borrow().city.clone();
                 if city.is_none() {
-                    set_text(hwnd, CITY_NOW, "Choose your city in the list first");
+                    set_text(hwnd, CITY_NOW, &s.lang.tr("Choose your city in the list first"));
                     if let Ok(edit) = GetDlgItem(Some(hwnd), CITY_EDIT.into()) {
                         SendMessageW(hwnd, WM_NEXTDLGCTL, Some(WPARAM(edit.0 as usize)), Some(LPARAM(1)));
                     }
@@ -541,6 +552,17 @@ fn ctl_color(s: &State, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     brush.0 as isize
 }
 
+/// Left edges of a checkbox's focus ring, box and label in a control `width` wide: the box on the
+/// left, or (right to left) on the right with the label right-aligned before it.
+fn check_layout(rtl: bool, width: i32, side: f32, inset: f32, label: i32) -> [f32; 3] {
+    if rtl {
+        let ring = width as f32 - side - 2.0 * inset;
+        [ring, ring + inset, 0.0]
+    } else {
+        [0.0, inset, label as f32]
+    }
+}
+
 // Win32 standard dialog template. Coordinates are dialog units scaled by Windows for the font/DPI.
 const BUTTON: u16 = 0x80;
 const EDIT: u16 = 0x81;
@@ -553,19 +575,23 @@ const SS_ENDELLIPSIS: u32 = 0x4000;
 const WIDTH: u16 = 260;
 const HEIGHT: u16 = 278;
 
-/// The dialog template; `own_class` names the window class (false: the system dialog class, for
-/// tests that create it without registering it).
-fn template(own_class: bool) -> Vec<u32> {
+/// The dialog template in `lang`; `own_class` names the window class (false: the system dialog
+/// class, for tests that create it without registering it). Arabic: mirrored (right to left), the
+/// controls read right to left.
+fn template(own_class: bool, lang: Lang) -> Vec<u32> {
     let style = (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_CENTER | DS_MODALFRAME | DS_SETFONT) as u32;
+    let rtl = lang.rtl();
     // A taskbar button of its own: its owner, the main window, is hidden.
-    let ex = WS_EX_APPWINDOW.0;
+    let ex = WS_EX_APPWINDOW.0 | if rtl { WS_EX_LAYOUTRTL.0 } else { 0 };
+    // The dialog manager does not pass the mirroring on to the controls: each gets it itself.
+    let item_ex = if rtl { WS_EX_LAYOUTRTL.0 | WS_EX_RTLREADING.0 } else { 0 };
     let mut data = vec![style as u16, (style >> 16) as u16, ex as u16, (ex >> 16) as u16, 0, 0, 0, WIDTH, HEIGHT, 0];
     if own_class {
         data.extend("PrayerBar.Settings".encode_utf16().chain([0]));
     } else {
         data.push(0);
     }
-    data.extend("PrayerBar settings".encode_utf16().chain([0, 9]));
+    data.extend(lang.tr("PrayerBar settings").encode_utf16().chain([0, 9]));
     data.extend("Segoe UI".encode_utf16().chain([0]));
     let mut count = 0;
     let mut item = |class, id, style: u32, [x, y, w, h]: [u16; 4], text: &str| {
@@ -573,7 +599,7 @@ fn template(own_class: bool) -> Vec<u32> {
             data.push(0);
         }
         let style = style | (WS_CHILD | WS_VISIBLE).0;
-        data.extend([style as u16, (style >> 16) as u16, 0, 0, x, y, w, h, id, 0xFFFF, class]);
+        data.extend([style as u16, (style >> 16) as u16, item_ex as u16, (item_ex >> 16) as u16, x, y, w, h, id, 0xFFFF, class]);
         data.extend(text.encode_utf16().chain([0, 0]));
         count += 1;
     };
@@ -581,26 +607,26 @@ fn template(own_class: bool) -> Vec<u32> {
     let check = tab | BS_AUTOCHECKBOX as u32;
     let combo = tab | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
     let owner = tab | BS_OWNERDRAW as u32;
-    item(STATIC, LABEL, 0, [12, 8, 60, 10], "City");
+    item(STATIC, LABEL, 0, [12, 8, 60, 10], &lang.tr("City"));
     item(STATIC, CITY_NOW, SS_RIGHT | SS_ENDELLIPSIS | SS_NOPREFIX, [72, 8, 176, 10], "");
     item(EDIT, CITY_EDIT, tab | ES_AUTOHSCROLL as u32, [16, 23, 228, 10], "");
     item(LISTBOX, CITY_LIST, tab | WS_VSCROLL.0 | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32, [16, 42, 228, 54], "");
-    item(STATIC, LABEL, 0, [12, 108, 96, 10], "Calculation method");
+    item(STATIC, LABEL, 0, [12, 108, 96, 10], &lang.tr("Calculation method"));
     item(COMBOBOX, METHOD, combo, [110, 106, 138, 160], "");
-    item(STATIC, LABEL, 0, [12, 126, 96, 10], "Asr");
+    item(STATIC, LABEL, 0, [12, 126, 96, 10], &lang.tr("Asr"));
     item(COMBOBOX, ASR, combo, [110, 124, 138, 60], "");
-    item(STATIC, LABEL, 0, [12, 144, 96, 10], "Language");
+    item(STATIC, LABEL, 0, [12, 144, 96, 10], &lang.tr("Language"));
     item(COMBOBOX, LANGUAGE, combo, [110, 142, 138, 50], "");
-    item(STATIC, LABEL, 0, [12, 164, 236, 10], "Notifications");
+    item(STATIC, LABEL, 0, [12, 164, 236, 10], &lang.tr("Notifications"));
     for (i, slot) in Slot::ALL.into_iter().enumerate() {
         let (col, row) = (i as u16 % 3, i as u16 / 3);
-        item(BUTTON, FIRST_NOTIFY + i as u16, check, [12 + col * 80, 176 + row * 14, 76, 12], slot.en());
+        item(BUTTON, FIRST_NOTIFY + i as u16, check, [12 + col * 80, 176 + row * 14, 76, 12], lang.prayer(slot));
     }
-    item(BUTTON, CLOCK24, check, [12, 208, 236, 12], "24-hour clock");
-    item(BUTTON, AUTOSTART, check, [12, 222, 236, 12], "Start with Windows");
-    item(BUTTON, AUTO_UPDATE, check, [12, 236, 236, 12], "Check for updates when PrayerBar starts");
-    item(BUTTON, SAVE, owner, [130, 256, 56, 16], "Save");
-    item(BUTTON, CANCEL, owner, [192, 256, 56, 16], "Cancel");
+    item(BUTTON, CLOCK24, check, [12, 208, 236, 12], &lang.tr("24-hour clock"));
+    item(BUTTON, AUTOSTART, check, [12, 222, 236, 12], &lang.tr("Start with Windows"));
+    item(BUTTON, AUTO_UPDATE, check, [12, 236, 236, 12], &lang.tr("Check for updates when PrayerBar starts"));
+    item(BUTTON, SAVE, owner, [130, 256, 56, 16], &lang.tr("Save"));
+    item(BUTTON, CANCEL, owner, [192, 256, 56, 16], &lang.tr("Cancel"));
     data[4] = count;
     if data.len() % 2 != 0 {
         data.push(0);
@@ -617,17 +643,22 @@ mod tests {
     #[test]
     fn method_label_all_variants_non_empty() {
         for m in CalcMethod::ALL {
-            assert!(!method_label(m).trim().is_empty(), "{m:?}");
+            assert!(!method_label(Lang::En, m).trim().is_empty(), "{m:?}");
+            assert!(!method_label(Lang::Ar, m).trim().is_empty(), "{m:?}");
+            assert_ne!(method_label(Lang::Ar, m), m.label(), "{m:?} in Arabic");
         }
     }
 
     #[test]
     fn auto_label_uses_country() {
-        let jo = auto_label("JO");
+        let jo = auto_label(Lang::En, "JO");
         assert!(jo.starts_with("Automatic ("), "{jo}");
         assert!(jo.contains("Jordan"), "{jo}");
-        assert!(auto_label("AE").contains("Dubai"));
-        assert!(auto_label("").contains("Muslim World League"));
+        assert!(auto_label(Lang::En, "AE").contains("Dubai"));
+        assert!(auto_label(Lang::En, "").contains("Muslim World League"));
+        let ar = auto_label(Lang::Ar, "JO");
+        assert!(ar.starts_with("تلقائي ("), "{ar}");
+        assert!(ar.contains("الأردن"), "{ar}");
     }
 
     fn amman() -> PrayerPrefs {
@@ -646,7 +677,7 @@ mod tests {
     /// went in; searching and picking a city changes the city and the automatic method's label.
     #[test]
     fn win32_controls_round_trip_the_prefs() {
-        let template = template(false);
+        let template = template(false, Lang::En);
         unsafe {
             let hwnd = CreateDialogIndirectParamW(GetModuleHandleW(None).ok().map(Into::into), template.as_ptr().cast(), None, None, LPARAM(0)).unwrap();
             let tehran = PrayerPrefs { method: Some(CalcMethod::Tehran), asr: None, language: Lang::En, clock24: true, ..amman() };
@@ -669,7 +700,7 @@ mod tests {
                 assert_eq!(text_of(hwnd, CITY_NOW), "Dubai, AE");
                 let mut label = [0u16; 128];
                 let n = send(hwnd, METHOD, CB_GETLBTEXT, 0, label.as_mut_ptr() as isize) as usize;
-                assert_eq!(String::from_utf16_lossy(&label[..n]), auto_label("AE"));
+                assert_eq!(String::from_utf16_lossy(&label[..n]), auto_label(s.lang, "AE"));
                 let back = collect(hwnd, s.data.borrow().city.clone());
                 assert_eq!(back.prefs.city.as_ref().map(|c| (c.name.as_str(), c.country.as_str())), Some(("Dubai", "AE")));
                 assert_eq!(back.prefs.method, prefs.method, "the method choice stays as it was");
@@ -683,7 +714,7 @@ mod tests {
     /// get the app's colours, even while the state is borrowed; typing, picking and Save work.
     #[test]
     fn win32_dialog_proc_reenters_and_saves() {
-        let template = template(false);
+        let template = template(false, Lang::Ar);
         let state = State::new(&amman(), false, false, Opened::Hidden);
         unsafe {
             let hwnd = CreateDialogIndirectParamW(
@@ -717,5 +748,52 @@ mod tests {
             assert_eq!(saved.prefs.asr, Some(AsrMethod::Hanafi));
             DestroyWindow(hwnd).unwrap();
         }
+    }
+
+    /// Arabic: the window is mirrored (right to left), its controls read right to left and carry
+    /// the Arabic texts; English is left to right.
+    #[test]
+    fn win32_arabic_window_is_right_to_left() {
+        for (lang, title, notify, save) in [(Lang::Ar, "إعدادات PrayerBar", "الفجر", "حفظ"), (Lang::En, "PrayerBar settings", "Fajr", "Save")] {
+            let template = template(false, lang);
+            unsafe {
+                let hwnd = CreateDialogIndirectParamW(GetModuleHandleW(None).ok().map(Into::into), template.as_ptr().cast(), None, None, LPARAM(0)).unwrap();
+                let ex = |h: HWND| GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                let rtl = lang == Lang::Ar;
+                assert_eq!(ex(hwnd) & WS_EX_LAYOUTRTL.0 != 0, rtl, "{lang:?}: window layout");
+                for id in [CITY_NOW, CITY_LIST, METHOD, ASR, LANGUAGE, FIRST_NOTIFY, SAVE] {
+                    let ctl = ex(GetDlgItem(Some(hwnd), id.into()).unwrap());
+                    assert_eq!(ctl & WS_EX_LAYOUTRTL.0 != 0, rtl, "{lang:?}: control {id} mirrored");
+                    assert_eq!(ctl & WS_EX_RTLREADING.0 != 0, rtl, "{lang:?}: control {id} reads right to left");
+                }
+                // An edit control turns mirroring into right alignment (and a left scroll bar).
+                let edit = ex(GetDlgItem(Some(hwnd), CITY_EDIT.into()).unwrap());
+                assert_eq!(edit & WS_EX_RIGHT.0 != 0, rtl, "{lang:?}: search box right-aligned");
+                let mut buf = [0u16; 64];
+                let n = GetWindowTextW(hwnd, &mut buf) as usize;
+                assert_eq!(String::from_utf16_lossy(&buf[..n]), title);
+                assert_eq!(text_of(hwnd, FIRST_NOTIFY), notify);
+                assert_eq!(text_of(hwnd, SAVE), save);
+                // Mirrored: the method list (logical right half) is on the left, the "City" label
+                // (logical left) on the right.
+                let (mut wr, mut mr) = (RECT::default(), RECT::default());
+                GetWindowRect(hwnd, &mut wr).unwrap();
+                GetWindowRect(GetDlgItem(Some(hwnd), METHOD.into()).unwrap(), &mut mr).unwrap();
+                let left_gap = mr.left - wr.left;
+                let right_gap = wr.right - mr.right;
+                assert_eq!(left_gap < right_gap, rtl, "{lang:?}: method list gaps {left_gap} / {right_gap}");
+                DestroyWindow(hwnd).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn checkbox_layout_mirrors() {
+        // Left to right: ring at 0, box inset, label after the box.
+        assert_eq!(check_layout(false, 200, 16.0, 2.0, 25), [0.0, 2.0, 25.0]);
+        // Right to left: the box hugs the right edge, the label (right-aligned) runs from 0.
+        let [ring, box_x, label] = check_layout(true, 200, 16.0, 2.0, 25);
+        assert_eq!((ring, box_x, label), (180.0, 182.0, 0.0));
+        assert_eq!(box_x + 16.0 + 2.0, 200.0);
     }
 }

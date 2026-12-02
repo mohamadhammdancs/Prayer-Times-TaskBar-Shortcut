@@ -22,7 +22,7 @@
 - Prayer times within **±2 min** of the reference table in Task 2.
 - Idle memory/CPU in BatteryHub's class (low single-digit MB working set).
 - Build env (C: is full — everything on D:): `RUSTUP_HOME=D:\Dev\rustup CARGO_HOME=D:\Dev\cargo TMP=D:\Dev\tmp TEMP=D:\Dev\tmp`, cargo = `C:\Users\orlin\.cargo\bin\cargo.exe`. Commands below write `cargo` for short.
-- GitHub repo not created yet: use the constant `REPO = "OWNER/PrayerBar"`; Task 11 leaves it for Hammdan to fill in.
+- GitHub repo not created yet: use the constant `REPO = "mohamadhammdancs/Prayer-Times-TaskBar-Shortcut"`; Task 11 leaves it for Hammdan to fill in.
 
 ## Review Focus
 
@@ -43,7 +43,7 @@
 - Modify: `src/bin/taskbar.rs` class constants → `PrayerBar.Main`, `PrayerBar.Strip`, `PrayerBar.Card`; mutex `Local\PrayerBar`; main window title `PrayerBar`; tray tip `PrayerBar`
 - Modify: `src/i18n.rs:106` folder → `PrayerBar`; `src/tray_probe.rs:537` → skip classes starting with `"PrayerBar"` **or** `"BatteryHub"` (so neither strip mistakes the other for tray content)
 - Modify: `res/` icon → crescent icon (`prayerbar.ico`), `build.rs` description `"PrayerBar - prayer times on the taskbar"`
-- Modify: `src/update.rs:25` `REPO = "OWNER/PrayerBar"`
+- Modify: `src/update.rs:25` `REPO = "mohamadhammdancs/Prayer-Times-TaskBar-Shortcut"`
 - Create: `README.md` (what it is, credit + GPL, GeoNames attribution placeholder, SmartScreen note)
 
 **Interfaces:**
@@ -251,7 +251,7 @@ Method rules (from the spec): `Jordan` = Fajr 18°, Isha 18°, Maghrib +5 min (c
 **Interfaces:**
 - Produces: `pub enum Flavor { Installed, Portable }`, `pub fn flavor() -> Flavor` (Installed when the running exe's folder equals `install::TASKBAR.default_dir()`), `pub fn pick_asset(flavor: Flavor, version: &str, assets: &[Asset]) -> Option<&Asset>` (Installed → `PrayerBar-Setup-v{version}.exe`, Portable → `PrayerBar.exe`). Portable update: download to `<exe>.new`, verify SHA-256 against `SHA256SUMS.txt` (upstream code), rename running exe to `<exe>.old`, rename `.new` to the exe, relaunch, exit; on every start delete a leftover `<exe>.old`. Keep upstream URL validation (only `github.com/<REPO>/releases/download/...`).
 
-- [ ] **Step 1: Failing tests:** `pick_setup_when_installed`, `pick_portable_when_portable`, `pick_none_when_missing`, existing upstream URL-validation tests retargeted to `OWNER/PrayerBar` (asset names `PrayerBar-Setup-v9.exe`, `PrayerBar.exe`).
+- [ ] **Step 1: Failing tests:** `pick_setup_when_installed`, `pick_portable_when_portable`, `pick_none_when_missing`, existing upstream URL-validation tests retargeted to `mohamadhammdancs/Prayer-Times-TaskBar-Shortcut` (asset names `PrayerBar-Setup-v9.exe`, `PrayerBar.exe`).
 - [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** PASS.
 - [ ] **Step 5:** Commit: `feat: self-update for the portable exe`.
 

@@ -9,6 +9,10 @@
 //!    SHA256SUMS.txt must also carry a valid ECDSA P-256 signature (SHA256SUMS.txt.sig) made with
 //!    the matching private key. Checksums from the same place as the file only catch a broken
 //!    download; the signature also catches a release someone else uploaded;
+//!  * the portable exe updates itself the same way: `PrayerBar.exe` is downloaded next to the
+//!    running exe as `<exe>.new`, its SHA-256 is checked, then the running exe is renamed to
+//!    `<exe>.old` and `.new` takes its place (any failure puts the old exe back); the leftover
+//!    `.old` is deleted at the next start;
 //!  * the downloaded file stays open, with writing and deleting denied, from the hash check until
 //!    the setup has started, so it cannot be swapped in between.
 //!
@@ -22,14 +26,59 @@ use windows::Win32::Security::Cryptography::*;
 use windows::core::{HSTRING, PCWSTR};
 
 /// GitHub repository the updates come from (owner/name).
-pub const REPO: &str = "OWNER/PrayerBar";
+pub const REPO: &str = "mohamadhammdancs/Prayer-Times-TaskBar-Shortcut";
 /// Prefix of the setup file in a release ("PrayerBar-Setup-v1.1.exe").
 const SETUP_PREFIX: &str = "PrayerBar-Setup-";
+/// The portable exe's name in a release.
+const PORTABLE_NAME: &str = "PrayerBar.exe";
 /// Largest download accepted (the setup is about 1 MB).
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Public key (X || Y, 64 bytes, hex) of the release-signing key, set at build time from
 /// `release-signing.pub` when that file exists. None: releases are checked with SHA-256 only.
 const RELEASE_KEY_HEX: Option<&str> = option_env!("BH_RELEASE_KEY");
+
+/// One downloadable file of a release.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+}
+
+/// How this copy of the program is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flavor {
+    /// Runs from the folder the setup installs to; updates run the setup.
+    Installed,
+    /// Any other folder (the portable `PrayerBar.exe`); updates replace the exe itself.
+    Portable,
+}
+
+/// Installed when the running exe's folder is the setup's default folder, else Portable.
+pub fn flavor() -> Flavor {
+    let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    flavor_for(dir.as_deref(), &crate::install::TASKBAR.default_dir())
+}
+
+fn flavor_for(exe_dir: Option<&Path>, install_dir: &Path) -> Flavor {
+    fn norm(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+        s.trim_start_matches(r"\\?\").trim_end_matches('\\').to_string()
+    }
+    match exe_dir {
+        Some(d) if norm(d) == norm(install_dir) => Flavor::Installed,
+        _ => Flavor::Portable,
+    }
+}
+
+/// The release file `flavor` installs: the setup (`PrayerBar-Setup-v<version>.exe`) or the
+/// portable `PrayerBar.exe`.
+pub fn pick_asset<'a>(flavor: Flavor, version: &str, assets: &'a [Asset]) -> Option<&'a Asset> {
+    let want = match flavor {
+        Flavor::Installed => format!("{SETUP_PREFIX}v{version}.exe"),
+        Flavor::Portable => PORTABLE_NAME.to_string(),
+    };
+    assets.iter().find(|a| a.name == want)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -40,6 +89,8 @@ pub struct Release {
     pub sums_url: Option<String>,
     pub sig_url: Option<String>,
     pub page_url: String,
+    /// Every file of this repository's release (setup, portable exe, checksums ...).
+    pub assets: Vec<Asset>,
     /// Published as a pre-release on GitHub.
     pub prerelease: bool,
 }
@@ -147,7 +198,8 @@ fn parse_release(json: &str) -> Option<Release> {
     let sums_url = urls.iter().find(|u| file_name(u) == "SHA256SUMS.txt").cloned();
     let sig_url = urls.iter().find(|u| file_name(u) == "SHA256SUMS.txt.sig").cloned();
     let prerelease = json.contains("\"prerelease\": true") || json.contains("\"prerelease\":true");
-    Some(Release { version, setup_name: file_name(&setup_url).to_string(), setup_url, sums_url, sig_url, page_url, prerelease })
+    let assets = urls.iter().map(|u| Asset { name: file_name(u).to_string(), url: u.clone() }).collect();
+    Some(Release { version, setup_name: file_name(&setup_url).to_string(), setup_url, sums_url, sig_url, page_url, assets, prerelease })
 }
 
 /// A download URL of one of this repository's releases (no other host, path or scheme).
@@ -212,6 +264,14 @@ pub fn expected_hash(sums: &str, name: &str) -> Option<String> {
 pub struct Verified {
     path: PathBuf,
     _lock: std::fs::File,
+    /// Set for the portable exe: the running exe to replace and the SHA-256 `path` must still have.
+    portable: Option<PortableSwap>,
+}
+
+#[derive(Debug)]
+struct PortableSwap {
+    exe: PathBuf,
+    sha256: String,
 }
 
 impl Verified {
@@ -220,9 +280,19 @@ impl Verified {
         &self.path
     }
 
-    /// Starts the setup with `args`; the file lock is released once the process runs.
+    /// True for a portable update: `start` replaces the running exe and starts the new one, and
+    /// the caller must then close this process.
+    pub fn is_portable(&self) -> bool {
+        self.portable.is_some()
+    }
+
+    /// Starts the setup with `args`; the file lock is released once the process runs. A portable
+    /// update ignores `args`: it swaps the exe files and starts the new exe.
     pub fn start(self, args: &[&str], no_window: bool) -> std::io::Result<()> {
         use std::os::windows::process::CommandExt;
+        if self.portable.is_some() {
+            return self.start_portable();
+        }
         self.start_with(|path| {
             let mut cmd = std::process::Command::new(path);
             cmd.args(args);
@@ -233,6 +303,29 @@ impl Verified {
         })
     }
 
+    /// Swaps the verified `<exe>.new` in and starts it. On any failure the previous exe is back.
+    fn start_portable(self) -> std::io::Result<()> {
+        let Verified { path, _lock, portable } = self;
+        let Some(PortableSwap { exe, sha256 }) = portable else { return Ok(()) };
+        drop(_lock); // a locked file cannot be renamed
+        let io = std::io::Error::other;
+        let on_disk = std::fs::read(&path)?;
+        if sha256_hex(&on_disk).map_err(io)? != sha256 {
+            let _ = std::fs::remove_file(&path);
+            return Err(io("the saved update changed after it was verified - it was not installed".into()));
+        }
+        swap_exe(&exe, &path).map_err(io)?;
+        // The new process waits for this one to end before it takes the single-instance mutex.
+        let spawned = std::process::Command::new(&exe).arg("--after-update").arg(std::process::id().to_string()).spawn();
+        if let Err(e) = spawned {
+            return Err(io(match undo_swap(&exe) {
+                Ok(()) => format!("could not start the new version ({e}); the previous version was kept"),
+                Err(r) => format!("could not start the new version ({e}); {r}"),
+            }));
+        }
+        Ok(())
+    }
+
     fn start_with(self, launch: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
         let result = launch(&self.path);
         drop(self); // Keep the verified file locked until the launch attempt has returned.
@@ -240,40 +333,116 @@ impl Verified {
     }
 }
 
-/// Downloads the setup of `r`, verifies it (see the module notes) and returns it, locked, from a
-/// new folder under %TEMP%.
+/// Downloads the update of `r` for this copy (see the module notes), verifies it and returns it,
+/// locked: the setup in a new folder under %TEMP%, or for the portable exe `<exe>.new`.
 pub fn download(r: &Release) -> Result<Verified, String> {
-    if !is_release_asset(&r.setup_url) {
-        return Err("the release's setup is not on this project's GitHub release page".into());
+    if r.sums_url.is_none() {
+        return Err("the release has no SHA256SUMS.txt, so the update cannot be verified - it was not installed".into());
     }
-    let sums_url = r.sums_url.as_ref().ok_or("the release has no SHA256SUMS.txt, so the setup cannot be verified - it was not started")?;
+    let flavor = flavor();
+    let (name, url) = match pick_asset(flavor, &r.version, &r.assets) {
+        Some(a) => (a.name.clone(), a.url.clone()),
+        // A setup of an unusual name (the release lists one setup).
+        None if flavor == Flavor::Installed => (r.setup_name.clone(), r.setup_url.clone()),
+        None => return Err("the release has no portable PrayerBar.exe".into()),
+    };
+    let exe = if flavor == Flavor::Portable { Some(std::env::current_exe().map_err(|e| e.to_string())?) } else { None };
+    download_asset(r, &name, &url, exe)
+}
+
+fn download_asset(r: &Release, name: &str, url: &str, portable_exe: Option<PathBuf>) -> Result<Verified, String> {
+    if !is_release_asset(url) {
+        return Err("the release's file is not on this project's GitHub release page".into());
+    }
+    let sums_url = r.sums_url.as_ref().ok_or("the release has no SHA256SUMS.txt, so the update cannot be verified - it was not installed")?;
     let sums_raw = http_get(sums_url)?;
     if let Some(key) = release_key() {
-        let sig_url = r.sig_url.as_ref().ok_or("the release is not signed (no SHA256SUMS.txt.sig) - the setup was not started")?;
+        let sig_url = r.sig_url.as_ref().ok_or("the release is not signed (no SHA256SUMS.txt.sig) - it was not installed")?;
         let sig = http_get(sig_url)?;
         if !verify_signature(&sums_raw, &decode_sig(&sig).ok_or("the release signature is damaged")?, &key) {
-            return Err("the release signature does not match this program's release key - the setup was not started".into());
+            return Err("the release signature does not match this program's release key - it was not installed".into());
         }
     }
     let sums = String::from_utf8_lossy(&sums_raw).to_string();
-    let expected = expected_hash(&sums, &r.setup_name).ok_or("the release's SHA256SUMS.txt does not list the setup")?;
-    let data = http_get(&r.setup_url)?;
+    let expected = expected_hash(&sums, name).ok_or("the release's SHA256SUMS.txt does not list the file")?;
+    let data = http_get(url)?;
     let actual = sha256_hex(&data)?;
     if actual != expected {
-        return Err(format!("checksum mismatch (expected {expected}, got {actual}) - the setup was not started"));
+        return Err(format!("checksum mismatch (expected {expected}, got {actual}) - it was not installed"));
     }
-    // A fresh folder per download (no fixed, guessable path).
-    let dir = std::env::temp_dir().join(format!("PrayerBar-Update-{}-{}", std::process::id(), crate::util::now_secs()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(&r.setup_name);
-    std::fs::write(&path, &data).map_err(|e| e.to_string())?;
+    let path = match &portable_exe {
+        Some(exe) => new_path(exe),
+        None => {
+            // A fresh folder per download (no fixed, guessable path).
+            let dir = std::env::temp_dir().join(format!("PrayerBar-Update-{}-{}", std::process::id(), crate::util::now_secs()));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            dir.join(name)
+        }
+    };
+    std::fs::write(&path, &data).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     // Lock it, then check what is on disk is still what was verified.
     let lock = open_locked(&path).map_err(|e| e.to_string())?;
     let on_disk = std::fs::read(&path).map_err(|e| e.to_string())?;
     if sha256_hex(&on_disk)? != expected {
-        return Err("the saved setup changed after it was verified - it was not started".into());
+        drop(lock);
+        let _ = std::fs::remove_file(&path);
+        return Err("the saved update changed after it was verified - it was not installed".into());
     }
-    Ok(Verified { path, _lock: lock })
+    Ok(Verified { path, _lock: lock, portable: portable_exe.map(|exe| PortableSwap { exe, sha256: expected }) })
+}
+
+// ---- portable exe swap -------------------------------------------------------------------------
+
+fn with_suffix(exe: &Path, suffix: &str) -> PathBuf {
+    let mut s = exe.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// `<exe>.new`: where the downloaded update waits until it is swapped in.
+fn new_path(exe: &Path) -> PathBuf {
+    with_suffix(exe, ".new")
+}
+
+/// `<exe>.old`: the previous exe after a swap.
+fn old_path(exe: &Path) -> PathBuf {
+    with_suffix(exe, ".old")
+}
+
+/// Replaces `exe` (possibly the running program) with `new`: `exe` -> `<exe>.old`, `new` -> `exe`.
+/// If anything fails the previous exe is put back, so there is always a working exe.
+fn swap_exe(exe: &Path, new: &Path) -> Result<(), String> {
+    if !new.is_file() {
+        return Err(format!("the downloaded update {} is missing", new.display()));
+    }
+    let old = old_path(exe);
+    let _ = std::fs::remove_file(&old); // a leftover of an earlier update
+    std::fs::rename(exe, &old).map_err(|e| format!("cannot move the current program aside: {e}"))?;
+    if let Err(e) = std::fs::rename(new, exe) {
+        return Err(match std::fs::rename(&old, exe) {
+            Ok(()) => format!("cannot put the new version in place: {e}; the previous version was kept"),
+            Err(r) => format!("cannot put the new version in place: {e}; the previous version could not be restored ({r}), it is {}", old.display()),
+        });
+    }
+    Ok(())
+}
+
+/// Reverses a successful `swap_exe`: the new exe goes away, `<exe>.old` is the exe again.
+fn undo_swap(exe: &Path) -> Result<(), String> {
+    let old = old_path(exe);
+    let _ = std::fs::remove_file(exe);
+    std::fs::rename(&old, exe).map_err(|e| format!("the previous version could not be restored ({e}), it is {}", old.display()))
+}
+
+fn remove_old_for(exe: &Path) {
+    let _ = std::fs::remove_file(old_path(exe));
+}
+
+/// Deletes the `<exe>.old` an earlier update left (errors are ignored). Call at every start.
+pub fn remove_leftover_old() {
+    if let Ok(exe) = std::env::current_exe() {
+        remove_old_for(&exe);
+    }
 }
 
 /// Opens `path` for reading with only read sharing: no one can write, rename or delete it.
@@ -518,14 +687,14 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = r#"{
-      "html_url": "https://github.com/OWNER/PrayerBar/releases/tag/v1.5",
+      "html_url": "https://github.com/mohamadhammdancs/Prayer-Times-TaskBar-Shortcut/releases/tag/v1.5",
       "tag_name": "v1.5",
       "prerelease": false,
       "assets": [
         { "name": "PrayerBar-Setup-v1.5.exe",
-          "browser_download_url": "https://github.com/OWNER/PrayerBar/releases/download/v1.5/PrayerBar-Setup-v1.5.exe" },
+          "browser_download_url": "https://github.com/mohamadhammdancs/Prayer-Times-TaskBar-Shortcut/releases/download/v1.5/PrayerBar-Setup-v1.5.exe" },
         { "name": "SHA256SUMS.txt",
-          "browser_download_url": "https://github.com/OWNER/PrayerBar/releases/download/v1.5/SHA256SUMS.txt" }
+          "browser_download_url": "https://github.com/mohamadhammdancs/Prayer-Times-TaskBar-Shortcut/releases/download/v1.5/SHA256SUMS.txt" }
       ]
     }"#;
 
@@ -549,15 +718,15 @@ mod tests {
         // A setup hosted anywhere else (another repository, another host, plain http) is not used.
         for bad in [
             "https://github.com/someone/else/releases/download/v9/PrayerBar-Setup-v9.exe",
-            "http://github.com/OWNER/PrayerBar/releases/download/v9/PrayerBar-Setup-v9.exe",
-            "https://evil.example/OWNER/PrayerBar/releases/download/v9/PrayerBar-Setup-v9.exe",
-            "https://github.com/OWNER/PrayerBar/releases/download/../x/PrayerBar-Setup-v9.exe",
+            "http://github.com/mohamadhammdancs/Prayer-Times-TaskBar-Shortcut/releases/download/v9/PrayerBar-Setup-v9.exe",
+            "https://evil.example/mohamadhammdancs/Prayer-Times-TaskBar-Shortcut/releases/download/v9/PrayerBar-Setup-v9.exe",
+            "https://github.com/mohamadhammdancs/Prayer-Times-TaskBar-Shortcut/releases/download/../x/PrayerBar-Setup-v9.exe",
         ] {
             assert!(!is_release_asset(bad), "{bad}");
             let json = format!(r#"{{"tag_name": "v9", "assets": [{{"browser_download_url": "{bad}"}}]}}"#);
             assert!(parse_release(&json).is_none(), "{bad}");
         }
-        assert!(is_release_asset("https://github.com/OWNER/PrayerBar/releases/download/v1.5/SHA256SUMS.txt"));
+        assert!(is_release_asset("https://github.com/mohamadhammdancs/Prayer-Times-TaskBar-Shortcut/releases/download/v1.5/SHA256SUMS.txt"));
         assert!(parse_release(r#"{"tag_name": "v1.5; rm", "assets": []}"#).is_none());
     }
 
@@ -620,7 +789,7 @@ mod tests {
     #[test]
     fn release_list_is_split_into_objects() {
         let json = format!(
-            r#"[{SAMPLE}, {{"tag_name": "v1.4", "body": "notes with {{ braces }} and \"quotes\"", "browser_download_url": "https://github.com/OWNER/PrayerBar/releases/download/v1.4/PrayerBar-Setup-v1.4.exe"}}]"#
+            r#"[{SAMPLE}, {{"tag_name": "v1.4", "body": "notes with {{ braces }} and \"quotes\"", "browser_download_url": "https://github.com/mohamadhammdancs/Prayer-Times-TaskBar-Shortcut/releases/download/v1.4/PrayerBar-Setup-v1.4.exe"}}]"#
         );
         let objs = split_objects(&json);
         assert_eq!(objs.len(), 2);
@@ -652,7 +821,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("setup.exe");
         std::fs::write(&path, b"test setup").unwrap();
-        let setup = Verified { path: path.clone(), _lock: open_locked(&path).unwrap() };
+        let setup = Verified { path: path.clone(), _lock: open_locked(&path).unwrap(), portable: None };
         assert_eq!(setup.path(), path.as_path());
         setup.start_with(|selected| {
             assert_eq!(selected, path.as_path());
@@ -660,6 +829,121 @@ mod tests {
             assert!(std::fs::OpenOptions::new().write(true).open(selected).is_err());
             Ok(())
         }).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn asset(name: &str) -> Asset {
+        Asset { name: name.into(), url: format!("https://github.com/{REPO}/releases/download/v1.5/{name}") }
+    }
+
+    #[test]
+    fn pick_setup_when_installed() {
+        let assets = [asset("PrayerBar.exe"), asset("PrayerBar-Setup-v1.5.exe"), asset("SHA256SUMS.txt")];
+        assert_eq!(pick_asset(Flavor::Installed, "1.5", &assets).unwrap().name, "PrayerBar-Setup-v1.5.exe");
+    }
+
+    #[test]
+    fn pick_portable_when_portable() {
+        let assets = [asset("PrayerBar-Setup-v1.5.exe"), asset("PrayerBar.exe"), asset("SHA256SUMS.txt")];
+        assert_eq!(pick_asset(Flavor::Portable, "1.5", &assets).unwrap().name, "PrayerBar.exe");
+    }
+
+    #[test]
+    fn pick_none_when_missing() {
+        let assets = [asset("PrayerBar-Setup-v1.4.exe"), asset("SHA256SUMS.txt")];
+        assert!(pick_asset(Flavor::Installed, "1.5", &assets).is_none());
+        assert!(pick_asset(Flavor::Portable, "1.5", &assets).is_none());
+        assert!(pick_asset(Flavor::Portable, "1.5", &[]).is_none());
+    }
+
+    #[test]
+    fn release_lists_its_assets() {
+        let json = SAMPLE.replace("v1.5/SHA256SUMS.txt", "v1.5/PrayerBar.exe");
+        let r = parse_release(&json).unwrap();
+        assert!(pick_asset(Flavor::Portable, &r.version, &r.assets).is_some());
+        assert!(pick_asset(Flavor::Installed, &r.version, &r.assets).is_some());
+    }
+
+    #[test]
+    fn flavor_is_installed_only_in_the_install_folder() {
+        let install = Path::new(r"C:\Users\a\AppData\Local\Programs\PrayerBar");
+        assert_eq!(flavor_for(Some(Path::new(r"c:\users\A\appdata\local\programs\prayerbar\")), install), Flavor::Installed);
+        assert_eq!(flavor_for(Some(Path::new(r"D:\Tools")), install), Flavor::Portable);
+        assert_eq!(flavor_for(Some(&install.join("sub")), install), Flavor::Portable);
+        assert_eq!(flavor_for(None, install), Flavor::Portable);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pb-swap-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn swap_replaces_the_exe_and_keeps_the_old_one() {
+        let dir = temp_dir("ok");
+        let (exe, new) = (dir.join("prayerbar.exe"), dir.join("prayerbar.exe.new"));
+        std::fs::write(&exe, b"old build").unwrap();
+        std::fs::write(&new, b"new build").unwrap();
+        swap_exe(&exe, &new).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new build");
+        assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"old build");
+        assert!(!new.exists());
+        // The next start deletes the leftover.
+        remove_old_for(&exe);
+        assert!(!old_path(&exe).exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new build");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn swap_rolls_back_when_the_new_file_cannot_be_moved() {
+        let dir = temp_dir("rollback");
+        let (exe, new) = (dir.join("prayerbar.exe"), dir.join("prayerbar.exe.new"));
+        std::fs::write(&exe, b"old build").unwrap();
+        std::fs::write(&new, b"new build").unwrap();
+        let held = open_locked(&new).unwrap(); // cannot be renamed while held
+        assert!(swap_exe(&exe, &new).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old build", "the working exe must be back");
+        assert!(!old_path(&exe).exists());
+        drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn swap_changes_nothing_when_the_exe_cannot_be_moved() {
+        let dir = temp_dir("locked");
+        let (exe, new) = (dir.join("prayerbar.exe"), dir.join("prayerbar.exe.new"));
+        std::fs::write(&exe, b"old build").unwrap();
+        std::fs::write(&new, b"new build").unwrap();
+        let held = open_locked(&exe).unwrap();
+        assert!(swap_exe(&exe, &new).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old build");
+        assert_eq!(std::fs::read(&new).unwrap(), b"new build");
+        drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn swap_refuses_a_missing_new_file() {
+        let dir = temp_dir("missing");
+        let exe = dir.join("prayerbar.exe");
+        std::fs::write(&exe, b"old build").unwrap();
+        assert!(swap_exe(&exe, &dir.join("prayerbar.exe.new")).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old build");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn undo_swap_restores_the_previous_exe() {
+        let dir = temp_dir("undo");
+        let (exe, new) = (dir.join("prayerbar.exe"), dir.join("prayerbar.exe.new"));
+        std::fs::write(&exe, b"old build").unwrap();
+        std::fs::write(&new, b"new build").unwrap();
+        swap_exe(&exe, &new).unwrap();
+        undo_swap(&exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old build");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

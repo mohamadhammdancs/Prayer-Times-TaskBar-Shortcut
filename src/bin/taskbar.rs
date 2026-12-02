@@ -24,7 +24,7 @@ use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, H
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{
@@ -3478,7 +3478,10 @@ fn on_update_downloaded(main: HWND, result: Result<prayerbar::update::Verified, 
         // No console window and no "Update finished" box afterwards. A failed download or start
         // is not shown either; the next start tries again.
         if let Ok(setup) = result {
-            let _ = setup.start(&["/update", "/S", "/nonotify"], true);
+            let portable = setup.is_portable();
+            if setup.start(&["/update", "/S", "/nonotify"], true).is_ok() && portable {
+                close_for_update(main);
+            }
         }
         return;
     }
@@ -3486,12 +3489,22 @@ fn on_update_downloaded(main: HWND, result: Result<prayerbar::update::Verified, 
         // The setup closes this program (and starts the new version) itself.
         Ok(setup) => {
             let path = setup.path().to_path_buf();
-            if let Err(e) = setup.start(&["/update"], false) {
-                message(
-                    main,
-                    &trf("Could not start the setup:\n{error}\n\n{path}", &[("error", &e.to_string()), ("path", &path.display().to_string())]),
-                    MB_OK | MB_ICONWARNING,
-                );
+            let portable = setup.is_portable();
+            match setup.start(&["/update"], false) {
+                // Portable: the new exe is running; this process ends so it can take over.
+                Ok(()) if portable => close_for_update(main),
+                Ok(()) => {}
+                // Portable: the old exe is back in place; the usual update error box.
+                Err(e) if portable => {
+                    message(main, &trf("The update could not be downloaded:\n{error}", &[("error", &e.to_string())]), MB_OK | MB_ICONWARNING);
+                }
+                Err(e) => {
+                    message(
+                        main,
+                        &trf("Could not start the setup:\n{error}\n\n{path}", &[("error", &e.to_string()), ("path", &path.display().to_string())]),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
             }
         }
         Err(e) => {
@@ -3500,6 +3513,28 @@ fn on_update_downloaded(main: HWND, result: Result<prayerbar::update::Verified, 
                 &trf("The update could not be downloaded:\n{error}", &[("error", &e.to_string())]),
                 MB_OK | MB_ICONWARNING,
             );
+        }
+    }
+}
+
+/// After a portable update the new exe is running: close this window (and so this process).
+fn close_for_update(main: HWND) {
+    unsafe {
+        let _ = DestroyWindow(main);
+    }
+}
+
+/// `--after-update <pid>`: this exe was just started by the one being replaced; wait (at most
+/// 15 s) for that process to end so it has released the single-instance mutex.
+fn wait_for_updater() {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(pid) = args.iter().position(|a| a == "--after-update").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()) else {
+        return;
+    };
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(h, 15_000);
+            let _ = windows::Win32::Foundation::CloseHandle(h);
         }
     }
 }
@@ -4799,6 +4834,9 @@ fn main() {
         if std::env::args().any(|a| a == "--update-check") {
             std::process::exit(update_check_code(&prayerbar::update::check()));
         }
+        // After a portable update: let the old process end, then delete its renamed exe.
+        wait_for_updater();
+        prayerbar::update::remove_leftover_old();
         // One instance only (diagnostic runs with BH_DEBUG may start a second one for testing).
         // GetLastError must be read right after CreateMutexW: reading an environment variable that
         // is not set overwrites it (ERROR_ENVVAR_NOT_FOUND), which used to let every copy start.

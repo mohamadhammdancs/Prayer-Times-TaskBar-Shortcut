@@ -302,6 +302,8 @@ impl Ui {
             self.buf = Buffer::new(w, h);
         }
         let Some(mut b) = self.buf.take() else { return };
+        // Arabic: every line reads right to left and is right-aligned (gui::text_flags).
+        b.set_rtl(prayerbar::i18n::lang().rtl());
         self.hits.clear();
         let t = self.theme;
         b.clear(t.bg);
@@ -409,7 +411,7 @@ impl Ui {
             Plan::Reinstall => (trf("{version} installed - this is the same version", &[("version", &self.version_label())]), t.text),
             Plan::Downgrade(v) => (trf("v{old} installed - newer than this setup ({version})", &[("old", v), ("version", &self.version_label())]), t.orange),
         };
-        b.text(&tr("On this PC"), lf, t.faint, rect(p + ip, y + ip - self.px(2.0), w, self.px(18.0)), DT_LEFT | DT_SINGLELINE);
+        b.text(&tr("On this PC"), lf, t.faint, rect(p + ip, y + ip - self.px(2.0), w - 2 * p - 2 * ip, self.px(18.0)), DT_LEFT | DT_SINGLELINE);
         b.text(&status, vf, status_c, rect(p + ip, y + ip + self.px(16.0), w - 2 * p - 2 * ip, self.px(22.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         let mut where_ = if st.installed { st.dir.display().to_string() } else { trf("Installs to {path}", &[("path", &self.ed.default_dir().display().to_string())]) };
         if st.running {
@@ -520,7 +522,7 @@ impl Ui {
                     b.rrect((w - p - self.px(8.0)) as f32, top, 3.0 * self.s, thumb, 1.5 * self.s, t.faint, 0.8);
                 }
                 if list.is_empty() {
-                    b.text(&tr("No releases found."), nf, t.dim, rect(p + self.px(16.0), y + self.px(16.0), w, self.px(20.0)), DT_LEFT | DT_SINGLELINE);
+                    b.text(&tr("No releases found."), nf, t.dim, rect(p + self.px(16.0), y + self.px(16.0), w - 2 * p - self.px(32.0), self.px(20.0)), DT_LEFT | DT_SINGLELINE);
                 }
             }
         }

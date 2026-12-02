@@ -326,8 +326,12 @@ where
             let next = *s == slot && *t == at;
             let mut time = t.with_timezone(&tz).format(fmt).to_string();
             if lang == Lang::Ar {
-                // Western digits in both languages; AM / PM as Arabic apps write them.
-                time = time.replace("AM", "ص").replace("PM", "م");
+                // Western digits in both languages; AM / PM as Arabic apps write them. The
+                // right-to-left mark makes the line read right to left, so "م" comes first
+                // (on the left of the digits) on a card drawn with a left-to-right base.
+                if time.contains('M') {
+                    time = format!("\u{200F}{}", time.replace("AM", "ص").replace("PM", "م"));
+                }
             }
             format!("{}\t{}\t{}\t{}", if next { "1" } else { "0" }, s.en(), time, s.ar())
         })
@@ -3965,7 +3969,9 @@ unsafe fn show_menu(from: Option<HWND>) {
             ui::set_menu_theme(owner, dark);
             // Drawn like Windows 11's own context menus (rows, icons, highlight, chevrons).
             let modern = ui::ModernMenu::apply(menu, &icons, owner, dark);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, owner, None);
+            // Arabic: the menu opens mirrored (ui::draw_menu_item lays its rows out right to left).
+            let rtl = if prayerbar::i18n::lang().rtl() { TPM_LAYOUTRTL } else { TRACK_POPUP_MENU_FLAGS(0) };
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | rtl, pt.x, pt.y, None, owner, None);
             // Whatever the mouse crossed while the menu was open does not open the card.
             with_app(|a| a.hide_tip());
             drop(modern);
@@ -4907,7 +4913,7 @@ mod tests {
         assert_eq!((row[1], row[2], row[3]), ("Asr", "15:13", "العصر"));
         let p12 = PrayerPrefs { clock24: false, ..ar.clone() };
         let e12 = prayer_entry_at(&p12, at(2026, 12, 2, 14, 0));
-        assert_eq!(e12.detail.lines().nth(3).unwrap().split(TAB).nth(2), Some("3:13 م"));
+        assert_eq!(e12.detail.lines().nth(3).unwrap().split(TAB).nth(2), Some("\u{200F}3:13 م"));
         // Under an hour.
         assert_eq!(prayer_entry_at(&ar, at(2026, 12, 2, 14, 50)).level_text, "العصر 23د");
         let none = prayer_entry_at(&PrayerPrefs { city: None, ..ar }, at(2026, 12, 2, 14, 0));

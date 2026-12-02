@@ -13,6 +13,7 @@ Automatic = Automatic
 Automatic ({method}) = Automatic ({method})
 Back = Back
 Calculation method = Calculation method
+Cannot create {path}: {error} = Cannot create {path}: {error}
 Cancel = Cancel
 Check for updates = Check for updates
 Check for updates when PrayerBar starts = Check for updates when PrayerBar starts

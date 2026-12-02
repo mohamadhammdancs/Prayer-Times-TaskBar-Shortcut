@@ -617,6 +617,16 @@ fn menu_measurement_requires_a_registered_item() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn menu_rows_mirror_right_to_left() {
+    let ltr = menu_columns(false, 200, 9, 16, 22, 34);
+    assert_eq!(ltr, MenuColumns { icon: (9, 25), text: (34, 178), chevron: (178, 191) });
+    // Right to left: icon on the right, text up to it, chevron on the left.
+    let rtl = menu_columns(true, 200, 9, 16, 22, 34);
+    assert_eq!(rtl, MenuColumns { icon: (175, 191), text: (22, 166), chevron: (9, 22) });
+}
+
 /// Measures an item registered on the active owner-drawn menu.
 ///
 /// ```compile_fail,E0308
@@ -640,6 +650,25 @@ pub fn measure_menu_item(owner: HWND, id: usize) -> Option<(u32, u32)> {
     })
 }
 
+/// Columns (left, right) of a menu row `w` wide: icon, text and submenu chevron.
+#[derive(Debug, PartialEq)]
+struct MenuColumns {
+    icon: (i32, i32),
+    text: (i32, i32),
+    chevron: (i32, i32),
+}
+
+/// The row's columns: icon `inset` from the edge and `icon` wide, text from `text_start`, the
+/// chevron in the last `chevron` px. Right to left everything is mirrored.
+fn menu_columns(rtl: bool, w: i32, inset: i32, icon: i32, chevron: i32, text_start: i32) -> MenuColumns {
+    let ltr = MenuColumns { icon: (inset, inset + icon), text: (text_start, w - chevron), chevron: (w - chevron, w - inset) };
+    if !rtl {
+        return ltr;
+    }
+    let flip = |(a, b): (i32, i32)| (w - b, w - a);
+    MenuColumns { icon: flip(ltr.icon), text: flip(ltr.text), chevron: flip(ltr.chevron) }
+}
+
 /// Draws an item registered on the active owner-drawn menu.
 pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) -> bool {
     use windows::Win32::Graphics::Gdi::{BitBlt, ExcludeClipRect, SRCCOPY};
@@ -660,6 +689,10 @@ pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMS
         let disabled = dis.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
         let selected = dis.itemState.0 & ODS_SELECTED.0 != 0 && !disabled && !item.separator;
         let checked = dis.itemState.0 & ODS_CHECKED.0 != 0;
+        // A menu opened with TPM_LAYOUTRTL (Arabic) has a mirrored DC: the row is laid out right
+        // to left here and copied unmirrored, so its text is not flipped.
+        let rtl = unsafe { windows::Win32::Graphics::Gdi::GetLayout(dis.hDC) } & windows::Win32::Graphics::Gdi::LAYOUT_RTL.0 != 0;
+        let cols = menu_columns(rtl, w, px(9.0), px(16.0), px(22.0), px(34.0));
         let Some(mut buffer) = crate::gui::Buffer::new(w, h) else { return false };
         let dc = buffer.dc;
         let pix = buffer.px();
@@ -705,23 +738,26 @@ pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMS
                 let mark = if checked { Some(glyph::CHECK) } else { item.glyph };
                 if let Some(g) = mark {
                     let old = SelectObject(dc, HGDIOBJ(st.icons.0));
-                    let mut r = RECT { left: px(9.0), top: 0, right: px(9.0) + px(16.0), bottom: h };
+                    let mut r = RECT { left: cols.icon.0, top: 0, right: cols.icon.1, bottom: h };
                     draw_text(dc, &g.to_string(), &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     SelectObject(dc, old);
                 }
                 let old = SelectObject(dc, HGDIOBJ(st.font.0));
-                let mut r = RECT { left: px(34.0), top: 0, right: w - px(22.0), bottom: h };
-                draw_text(dc, &item.text, &mut r, DT_VCENTER | DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS);
+                let mut r = RECT { left: cols.text.0, top: 0, right: cols.text.1, bottom: h };
+                let dir = crate::gui::text_flags(windows::Win32::Graphics::Gdi::DT_LEFT, rtl);
+                draw_text(dc, &item.text, &mut r, dir | DT_VCENTER | DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS);
                 SelectObject(dc, old);
                 if item.popup {
                     let old = SelectObject(dc, HGDIOBJ(st.chevron.0));
-                    let mut r = RECT { left: w - px(22.0), top: 0, right: w - px(9.0), bottom: h };
-                    draw_text(dc, &glyph::RIGHT.to_string(), &mut r, windows::Win32::Graphics::Gdi::DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    let mut r = RECT { left: cols.chevron.0, top: 0, right: cols.chevron.1, bottom: h };
+                    let (chevron, side) = if rtl { (glyph::LEFT, windows::Win32::Graphics::Gdi::DT_LEFT) } else { (glyph::RIGHT, windows::Win32::Graphics::Gdi::DT_RIGHT) };
+                    draw_text(dc, &chevron.to_string(), &mut r, side | DT_VCENTER | DT_SINGLELINE);
                     SelectObject(dc, old);
                 }
             }
             let _ = windows::Win32::Graphics::Gdi::GdiFlush();
-            let _ = BitBlt(dis.hDC, rc.left, rc.top, w, h, Some(dc), 0, 0, SRCCOPY);
+            let rop = if rtl { windows::Win32::Graphics::Gdi::ROP_CODE(SRCCOPY.0 | windows::Win32::Graphics::Gdi::NOMIRRORBITMAP.0) } else { SRCCOPY };
+            let _ = BitBlt(dis.hDC, rc.left, rc.top, w, h, Some(dc), 0, 0, rop);
             // Keeps Windows from drawing its own submenu arrow over ours.
             ExcludeClipRect(dis.hDC, rc.left, rc.top, rc.right, rc.bottom);
         }

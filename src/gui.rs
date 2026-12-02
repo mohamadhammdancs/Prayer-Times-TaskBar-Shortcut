@@ -248,6 +248,8 @@ pub struct Buffer {
     pixel_len: usize,
     w: i32,
     h: i32,
+    /// Text reads right to left (see `set_rtl`).
+    rtl: bool,
 }
 
 impl Buffer {
@@ -296,7 +298,7 @@ impl Buffer {
             SetBkMode(dc, TRANSPARENT);
             let bits = bits.cast::<u32>();
             bits.write_bytes(0, pixel_len);
-            Some(Buffer { dc, bmp, old, bits, pixel_len, w, h })
+            Some(Buffer { dc, bmp, old, bits, pixel_len, w, h, rtl: false })
         }
     }
 
@@ -528,9 +530,16 @@ impl Buffer {
     // -- text --
 
     /// Draws `text` into `rc` (px) with GDI's DrawTextW and the given flags.
+    /// Right to left (Arabic): every `text` after this reads right to left, and left-aligned text
+    /// is right-aligned in its rectangle (see `text_flags`).
+    pub fn set_rtl(&mut self, rtl: bool) {
+        self.rtl = rtl;
+    }
+
     pub fn text(&mut self, text: &str, font: HFONT, c: COLORREF, rc: RECT, flags: DRAW_TEXT_FORMAT) {
         let mut w: Vec<u16> = text.encode_utf16().collect();
         let mut rc = rc;
+        let flags = text_flags(flags, self.rtl);
         unsafe {
             let old = SelectObject(self.dc, HGDIOBJ(font.0));
             SetTextColor(self.dc, c);
@@ -634,9 +643,53 @@ pub fn button(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, lab
     b.text(label, f, fg, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+/// DrawText flags for the text direction: right to left adds DT_RTLREADING (mixed lines such as
+/// "جارٍ تثبيت PrayerBar 1.0" keep their order) and turns left alignment into right alignment;
+/// centred and right-aligned text stay where they are.
+pub fn text_flags(flags: DRAW_TEXT_FORMAT, rtl: bool) -> DRAW_TEXT_FORMAT {
+    if !rtl {
+        return flags;
+    }
+    let left = flags.0 & (DT_CENTER.0 | DT_RIGHT.0) == 0;
+    flags | DT_RTLREADING | if left { DT_RIGHT } else { DRAW_TEXT_FORMAT(0) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_to_left_text_flags() {
+        let single = DT_SINGLELINE | DT_VCENTER;
+        assert_eq!(text_flags(DT_LEFT | single, false), DT_LEFT | single);
+        assert_eq!(text_flags(DT_LEFT | single, true), DT_RIGHT | DT_RTLREADING | single);
+        assert_eq!(text_flags(DT_LEFT | DT_WORDBREAK, true), DT_RIGHT | DT_RTLREADING | DT_WORDBREAK);
+        assert_eq!(text_flags(DT_CENTER | single, true), DT_CENTER | DT_RTLREADING | single);
+        assert_eq!(text_flags(DT_RIGHT | single, true), DT_RIGHT | DT_RTLREADING | single);
+    }
+
+    /// A buffer set right to left draws left-aligned text at the right end of its rectangle.
+    #[test]
+    fn right_to_left_buffer_right_aligns() {
+        let font = crate::ui::font(16, 400, "Segoe UI");
+        for rtl in [false, true] {
+            let mut b = Buffer::new(200, 30).unwrap();
+            b.clear(rgb(0, 0, 0));
+            b.set_rtl(rtl);
+            b.text("تم تثبيت PrayerBar 1.0.", font, rgb(255, 255, 255), rect(10, 0, 180, 30), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            let px = b.px().to_vec();
+            let cols: Vec<i32> = (0..200).filter(|&x| (0..30).any(|y| px[(y * 200 + x) as usize] & 0xFF > 128)).collect();
+            let (lo, hi) = (cols[0], cols[cols.len() - 1]);
+            if rtl {
+                assert!(hi >= 185 && lo > 20, "right to left: ink {lo}..{hi}");
+            } else {
+                assert!(lo <= 14 && hi < 175, "left to right: ink {lo}..{hi}");
+            }
+        }
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+    }
 
     #[test]
     fn dib_pixels_match_the_allocated_size() {

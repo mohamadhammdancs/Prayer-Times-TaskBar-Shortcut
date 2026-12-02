@@ -313,7 +313,7 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
 
     progress(0.12, &tr("Preparing the install folder"));
     if !dir.exists() {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| trf("Cannot create {path}: {error}", &[("path", &dir.display().to_string()), ("error", &e.to_string())]))?;
         log.ok(format!("Created {}", dir.display()));
     }
 

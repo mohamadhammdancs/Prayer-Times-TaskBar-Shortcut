@@ -69,7 +69,33 @@ struct Choice {
     auto_update: bool,
 }
 
+/// How the window comes up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Opened {
+    /// Asked for (click, menu): shown and activated.
+    ByUser,
+    /// First run, opened by PrayerBar itself: shown without activation (its taskbar button
+    /// flashes), so it never takes keystrokes meant for another window.
+    Automatically,
+    /// Tests: created hidden, never shown or activated.
+    #[cfg(test)]
+    Hidden,
+}
+
+/// The window's state. Win32 calls made while handling one message (SetDlgItemText, CB_*,
+/// WM_NEXTDLGCTL, ...) send other messages (WM_CTLCOLORSTATIC, WM_DRAWITEM, ...) straight back
+/// into `dialog_proc`. So the painting data is read-only (no borrow needed), and `data` / `fonts`
+/// are borrowed only for short spans that make no such call.
 struct State {
+    opened: Opened,
+    theme: Theme,
+    bg: HBRUSH,
+    card: HBRUSH,
+    fonts: RefCell<Fonts>,
+    data: RefCell<Data>,
+}
+
+struct Data {
     current: PrayerPrefs,
     autostart: bool,
     auto_update: bool,
@@ -77,10 +103,6 @@ struct State {
     city: Option<SavedCity>,
     results: Vec<&'static City>,
     saved: Option<Choice>,
-    theme: Theme,
-    bg: HBRUSH,
-    card: HBRUSH,
-    fonts: Fonts,
 }
 
 impl Drop for State {
@@ -94,18 +116,16 @@ impl Drop for State {
 }
 
 impl State {
-    fn new(current: &PrayerPrefs, autostart: bool, auto_update: bool) -> Self {
+    fn new(current: &PrayerPrefs, autostart: bool, auto_update: bool, opened: Opened) -> Self {
+        let theme = Theme::current();
+        let (bg, card) = unsafe { (CreateSolidBrush(theme.bg), CreateSolidBrush(theme.card)) };
         State {
-            current: current.clone(),
-            autostart,
-            auto_update,
-            city: current.city.clone(),
-            results: Vec::new(),
-            saved: None,
-            theme: Theme::current(),
-            bg: HBRUSH::default(),
-            card: HBRUSH::default(),
-            fonts: Fonts::default(),
+            opened,
+            theme,
+            bg,
+            card,
+            fonts: RefCell::new(Fonts::default()),
+            data: RefCell::new(Data { current: current.clone(), autostart, auto_update, city: current.city.clone(), results: Vec::new(), saved: None }),
         }
     }
 }
@@ -117,7 +137,7 @@ fn run_value() -> &'static str {
 /// Opens the settings window (modal, owned by `owner`) on `current`. Some(prefs) after Save (the
 /// caller stores them); None on Cancel, or when a settings window is already open (that one is
 /// brought to the front). Start with Windows and the update check are applied here on Save.
-pub fn show(owner: HWND, current: &PrayerPrefs) -> Option<PrayerPrefs> {
+pub fn show(owner: HWND, current: &PrayerPrefs, opened: Opened) -> Option<PrayerPrefs> {
     if OPEN.swap(true, Ordering::SeqCst) {
         unsafe {
             if let Ok(open) = FindWindowW(CLASS, PCWSTR::null()) {
@@ -137,7 +157,7 @@ pub fn show(owner: HWND, current: &PrayerPrefs) -> Option<PrayerPrefs> {
     register_class();
     let autostart = ui::autostart_enabled(run_value());
     let auto_update = reg_get_dword(TASKBAR.settings_key, AUTO_UPDATE_VALUE).unwrap_or(0) != 0;
-    let state = RefCell::new(State::new(current, autostart, auto_update));
+    let state = State::new(current, autostart, auto_update, opened);
     let template = template(true);
     unsafe {
         DialogBoxIndirectParamW(
@@ -148,7 +168,7 @@ pub fn show(owner: HWND, current: &PrayerPrefs) -> Option<PrayerPrefs> {
             LPARAM((&raw const state) as isize),
         );
     }
-    let choice = state.borrow_mut().saved.take()?;
+    let choice = state.data.borrow_mut().saved.take()?;
     if choice.autostart != autostart {
         ui::set_autostart(run_value(), choice.autostart);
     }
@@ -216,18 +236,22 @@ fn is_check(id: u16) -> bool {
 
 /// Fills the controls from the state (WM_INITDIALOG).
 fn init(hwnd: HWND, s: &State) {
+    let (current, autostart, auto_update, city) = {
+        let d = s.data.borrow();
+        (d.current.clone(), d.autostart, d.auto_update, d.city.clone())
+    };
     // Entry 0 is "Automatic (…)" (its text set by show_city), then every method.
     add_string(hwnd, METHOD, CB_ADDSTRING, "Automatic");
     for m in CalcMethod::ALL {
         add_string(hwnd, METHOD, CB_ADDSTRING, method_label(m));
     }
-    let method = s.current.method.and_then(|m| CalcMethod::ALL.iter().position(|x| *x == m)).map_or(0, |i| i + 1);
+    let method = current.method.and_then(|m| CalcMethod::ALL.iter().position(|x| *x == m)).map_or(0, |i| i + 1);
     send(hwnd, METHOD, CB_SETCURSEL, method, 0);
-    show_city(hwnd, s);
+    show_city(hwnd, city.as_ref());
     for label in ASR_CHOICES {
         add_string(hwnd, ASR, CB_ADDSTRING, label);
     }
-    let asr = match s.current.asr {
+    let asr = match current.asr {
         None => 0,
         Some(AsrMethod::Standard) => 1,
         Some(AsrMethod::Hanafi) => 2,
@@ -236,20 +260,20 @@ fn init(hwnd: HWND, s: &State) {
     for label in LANGUAGES {
         add_string(hwnd, LANGUAGE, CB_ADDSTRING, label);
     }
-    send(hwnd, LANGUAGE, CB_SETCURSEL, (s.current.language == Lang::Ar) as usize, 0);
-    for (i, on) in s.current.notify.iter().enumerate() {
+    send(hwnd, LANGUAGE, CB_SETCURSEL, (current.language == Lang::Ar) as usize, 0);
+    for (i, on) in current.notify.iter().enumerate() {
         check(hwnd, FIRST_NOTIFY + i as u16, *on);
     }
-    check(hwnd, CLOCK24, s.current.clock24);
-    check(hwnd, AUTOSTART, s.autostart);
-    check(hwnd, AUTO_UPDATE, s.auto_update);
+    check(hwnd, CLOCK24, current.clock24);
+    check(hwnd, AUTOSTART, autostart);
+    check(hwnd, AUTO_UPDATE, auto_update);
     let cue = wide("Search for a city");
     send(hwnd, CITY_EDIT, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
 }
 
 /// The chosen city's label and the method list's "Automatic (…)" entry for its country.
-fn show_city(hwnd: HWND, s: &State) {
-    let (now, auto) = match &s.city {
+fn show_city(hwnd: HWND, city: Option<&SavedCity>) {
+    let (now, auto) = match city {
         Some(c) => (city_label(&c.name, &c.country), auto_label(&c.country)),
         None => ("No city chosen".to_string(), "Automatic".to_string()),
     };
@@ -262,25 +286,30 @@ fn show_city(hwnd: HWND, s: &State) {
 }
 
 /// The search box changed: lists the matching cities.
-fn search(hwnd: HWND, s: &mut State) {
-    s.results = cities::search(&text_of(hwnd, CITY_EDIT), MAX_RESULTS);
+fn search(hwnd: HWND, s: &State) {
+    let results = cities::search(&text_of(hwnd, CITY_EDIT), MAX_RESULTS);
+    let labels: Vec<String> = results.iter().map(|c| city_label(c.name, c.country)).collect();
+    s.data.borrow_mut().results = results;
     send(hwnd, CITY_LIST, LB_RESETCONTENT, 0, 0);
-    for c in &s.results {
-        add_string(hwnd, CITY_LIST, LB_ADDSTRING, &city_label(c.name, c.country));
+    for label in labels {
+        add_string(hwnd, CITY_LIST, LB_ADDSTRING, &label);
     }
 }
 
 /// A city was picked in the list.
-fn pick(hwnd: HWND, s: &mut State) {
+fn pick(hwnd: HWND, s: &State) {
     let i = send(hwnd, CITY_LIST, LB_GETCURSEL, 0, 0);
-    if let Some(c) = usize::try_from(i).ok().and_then(|i| s.results.get(i)) {
-        s.city = Some(SavedCity { name: c.name.to_string(), country: c.country.to_string(), lat: c.lat, lon: c.lon });
-        show_city(hwnd, s);
-    }
+    let city = {
+        let mut d = s.data.borrow_mut();
+        let Some(c) = usize::try_from(i).ok().and_then(|i| d.results.get(i).copied()) else { return };
+        d.city = Some(SavedCity { name: c.name.to_string(), country: c.country.to_string(), lat: c.lat, lon: c.lon });
+        d.city.clone()
+    };
+    show_city(hwnd, city.as_ref());
 }
 
 /// What the controls say now.
-fn collect(hwnd: HWND, s: &State) -> Choice {
+fn collect(hwnd: HWND, city: Option<SavedCity>) -> Choice {
     let sel = |id| usize::try_from(send(hwnd, id, CB_GETCURSEL, 0, 0)).unwrap_or(0);
     let method = sel(METHOD).checked_sub(1).and_then(|i| CalcMethod::ALL.get(i).copied());
     let asr = match sel(ASR) {
@@ -289,7 +318,7 @@ fn collect(hwnd: HWND, s: &State) -> Choice {
         _ => None,
     };
     let prefs = PrayerPrefs {
-        city: s.city.clone(),
+        city,
         method,
         asr,
         notify: std::array::from_fn(|i| checked(hwnd, FIRST_NOTIFY + i as u16)),
@@ -313,7 +342,7 @@ fn frame_of(hwnd: HWND, ctl: HWND, scale: f32) -> RECT {
 }
 
 impl State {
-    fn paint_background(&mut self, hwnd: HWND, dc: HDC, scale: f32) -> bool {
+    fn paint_background(&self, hwnd: HWND, dc: HDC, scale: f32) -> bool {
         let mut area = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &mut area) };
         let Some(mut buffer) = Buffer::new(area.right, area.bottom) else { return false };
@@ -330,7 +359,7 @@ impl State {
     }
 
     /// Checkboxes (custom draw) and Save / Cancel (owner draw), in the app's colours.
-    fn paint_button(&mut self, hwnd: HWND, id: u16, dc: HDC, area: RECT, focused: bool, hot: bool) -> bool {
+    fn paint_button(&self, hwnd: HWND, id: u16, dc: HDC, area: RECT, focused: bool, hot: bool) -> bool {
         let scale = (unsafe { GetDpiForWindow(hwnd) }).max(96) as f32 / 96.0;
         let px = |n: f32| (n * scale).round() as i32;
         let (width, height) = (area.right, area.bottom);
@@ -347,7 +376,9 @@ impl State {
             }
             if on {
                 buffer.rrect(inset, top, side, side, 4.0 * scale, t.accent, 1.0);
-                let icon = self.fonts.get(px(11.0), 400, gui::Face::Icons);
+                // Short borrows of the fonts: only GDI calls while they are held (no messages).
+                let Ok(mut fonts) = self.fonts.try_borrow_mut() else { return false };
+                let icon = fonts.get(px(11.0), 400, gui::Face::Icons);
                 buffer.text("\u{E73E}", icon, t.on_accent, rect(inset as i32, top as i32, side as i32, side as i32), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
                 let fill = if hot { t.card_hover } else { t.card };
@@ -366,7 +397,8 @@ impl State {
                 area
             };
             let label = if id == SAVE { "Save" } else { "Cancel" };
-            gui::button(&mut buffer, &mut self.fonts, &t, scale, face, label, id == SAVE, u8::from(hot) as f32, true);
+            let Ok(mut fonts) = self.fonts.try_borrow_mut() else { return false };
+            gui::button(&mut buffer, &mut fonts, &t, scale, face, label, id == SAVE, u8::from(hot) as f32, true);
         }
         buffer.blit(dc);
         true
@@ -378,9 +410,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0);
         }
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
-        let Some(cell) = ptr.as_ref() else { return 0 };
-        let Ok(mut s) = cell.try_borrow_mut() else { return 0 };
+        // Shared, never mutably borrowed as a whole: the handlers below re-enter this procedure
+        // (see State).
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+        let Some(s) = ptr.as_ref() else { return 0 };
         let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
         let id = wp.0 as u16;
         let code = ((wp.0 >> 16) & 0xFFFF) as u32;
@@ -388,8 +421,6 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_INITDIALOG => {
                 gui::style_frame(hwnd, &s.theme);
                 ui::set_menu_theme(hwnd, s.theme.dark);
-                s.bg = CreateSolidBrush(s.theme.bg);
-                s.card = CreateSolidBrush(s.theme.card);
                 let dark = s.theme.dark;
                 for id in [CITY_EDIT, METHOD, ASR, LANGUAGE] {
                     if let Ok(ctl) = GetDlgItem(Some(hwnd), id.into()) {
@@ -399,12 +430,35 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if let Ok(list) = GetDlgItem(Some(hwnd), CITY_LIST.into()) {
                     let _ = SetWindowTheme(list, if dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, PCWSTR::null());
                 }
-                init(hwnd, &s);
+                init(hwnd, s);
                 SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(SAVE.into())), None);
-                let _ = SetForegroundWindow(hwnd);
+                match s.opened {
+                    Opened::ByUser => {
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    Opened::Automatically => {
+                        // Shown now, so the dialog manager does not show (and activate) it later;
+                        // FALSE below keeps it from setting the focus, which would activate it.
+                        // The keyboard focus goes to the search box once the user clicks it.
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let flash = FLASHWINFO {
+                            cbSize: size_of::<FLASHWINFO>() as u32,
+                            hwnd,
+                            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                            uCount: 3,
+                            dwTimeout: 0,
+                        };
+                        let _ = FlashWindowEx(&flash);
+                        return 0;
+                    }
+                    #[cfg(test)]
+                    Opened::Hidden => return 0,
+                }
             }
             WM_DPICHANGED => {
-                s.fonts.clear();
+                if let Ok(mut fonts) = s.fonts.try_borrow_mut() {
+                    fonts.clear();
+                }
                 return 0; // Windows scales the dialog and its controls.
             }
             WM_ERASEBKGND => return s.paint_background(hwnd, HDC(wp.0 as *mut _), scale) as isize,
@@ -439,33 +493,24 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     draw.itemState.0 & (ODS_HOTLIGHT.0 | ODS_SELECTED.0) != 0,
                 ) as isize;
             }
-            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-                let ctl = GetDlgCtrlID(HWND(lp.0 as *mut _)) as u16;
-                // The search box and the city list sit in their drawn frames; combo lists are
-                // card-coloured too.
-                let on_card = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
-                let (color, brush) = if on_card { (s.theme.card, s.card) } else { (s.theme.bg, s.bg) };
-                let fg = if ctl == CITY_NOW { s.theme.dim } else { s.theme.text };
-                let dc = HDC(wp.0 as *mut _);
-                SetTextColor(dc, fg);
-                SetBkColor(dc, color);
-                return brush.0 as isize;
-            }
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => return ctl_color(s, msg, wp, lp),
             WM_COMMAND if id == CITY_EDIT && matches!(code, EN_SETFOCUS | EN_KILLFOCUS) => {
                 let r = frame_of(hwnd, HWND(lp.0 as *mut _), scale);
                 let _ = InvalidateRect(Some(hwnd), Some(&r), true);
             }
-            WM_COMMAND if id == CITY_EDIT && code == EN_CHANGE => search(hwnd, &mut s),
-            WM_COMMAND if id == CITY_LIST && code == LBN_SELCHANGE => pick(hwnd, &mut s),
+            WM_COMMAND if id == CITY_EDIT && code == EN_CHANGE => search(hwnd, s),
+            WM_COMMAND if id == CITY_LIST && code == LBN_SELCHANGE => pick(hwnd, s),
             WM_COMMAND if id == SAVE => {
-                if s.city.is_none() {
+                let city = s.data.borrow().city.clone();
+                if city.is_none() {
                     set_text(hwnd, CITY_NOW, "Choose your city in the list first");
                     if let Ok(edit) = GetDlgItem(Some(hwnd), CITY_EDIT.into()) {
                         SendMessageW(hwnd, WM_NEXTDLGCTL, Some(WPARAM(edit.0 as usize)), Some(LPARAM(1)));
                     }
                     return 1;
                 }
-                s.saved = Some(collect(hwnd, &s));
+                let choice = collect(hwnd, city);
+                s.data.borrow_mut().saved = Some(choice);
                 let _ = EndDialog(hwnd, SAVE as isize);
             }
             WM_CLOSE => {
@@ -478,6 +523,22 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
     }
     1
+}
+
+/// WM_CTLCOLOR*: the app's colours. Uses only the read-only painting data, so it answers also
+/// while another handler of this window is running (it is sent from inside SetDlgItemText etc.).
+fn ctl_color(s: &State, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    let ctl = unsafe { GetDlgCtrlID(HWND(lp.0 as *mut _)) } as u16;
+    // The search box and the city list sit in their drawn frames; combo lists are card-coloured too.
+    let on_card = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
+    let (color, brush) = if on_card { (s.theme.card, s.card) } else { (s.theme.bg, s.bg) };
+    let fg = if ctl == CITY_NOW { s.theme.dim } else { s.theme.text };
+    let dc = HDC(wp.0 as *mut _);
+    unsafe {
+        SetTextColor(dc, fg);
+        SetBkColor(dc, color);
+    }
+    brush.0 as isize
 }
 
 // Win32 standard dialog template. Coordinates are dialog units scaled by Windows for the font/DPI.
@@ -590,7 +651,7 @@ mod tests {
             let hwnd = CreateDialogIndirectParamW(GetModuleHandleW(None).ok().map(Into::into), template.as_ptr().cast(), None, None, LPARAM(0)).unwrap();
             let tehran = PrayerPrefs { method: Some(CalcMethod::Tehran), asr: None, language: Lang::En, clock24: true, ..amman() };
             for (prefs, autostart, auto_update) in [(amman(), true, false), (tehran, false, true)] {
-                let mut s = State::new(&prefs, autostart, auto_update);
+                let s = State::new(&prefs, autostart, auto_update, Opened::Hidden);
                 for id in [METHOD, ASR, LANGUAGE] {
                     send(hwnd, id, CB_RESETCONTENT, 0, 0);
                 }
@@ -598,21 +659,62 @@ mod tests {
                 assert_eq!(send(hwnd, METHOD, CB_GETCOUNT, 0, 0), 1 + CalcMethod::ALL.len() as isize);
                 assert_eq!(send(hwnd, ASR, CB_GETCOUNT, 0, 0), 3);
                 assert_eq!(text_of(hwnd, CITY_NOW), "Amman, JO");
-                assert_eq!(collect(hwnd, &s), Choice { prefs: prefs.clone(), autostart, auto_update });
+                assert_eq!(collect(hwnd, s.data.borrow().city.clone()), Choice { prefs: prefs.clone(), autostart, auto_update });
 
                 set_text(hwnd, CITY_EDIT, "dubai");
-                search(hwnd, &mut s);
-                let i = s.results.iter().position(|c| c.name == "Dubai" && c.country == "AE").unwrap();
+                search(hwnd, &s);
+                let i = s.data.borrow().results.iter().position(|c| c.name == "Dubai" && c.country == "AE").unwrap();
                 send(hwnd, CITY_LIST, LB_SETCURSEL, i, 0);
-                pick(hwnd, &mut s);
+                pick(hwnd, &s);
                 assert_eq!(text_of(hwnd, CITY_NOW), "Dubai, AE");
                 let mut label = [0u16; 128];
                 let n = send(hwnd, METHOD, CB_GETLBTEXT, 0, label.as_mut_ptr() as isize) as usize;
                 assert_eq!(String::from_utf16_lossy(&label[..n]), auto_label("AE"));
-                let back = collect(hwnd, &s);
+                let back = collect(hwnd, s.data.borrow().city.clone());
                 assert_eq!(back.prefs.city.as_ref().map(|c| (c.name.as_str(), c.country.as_str())), Some(("Dubai", "AE")));
                 assert_eq!(back.prefs.method, prefs.method, "the method choice stays as it was");
             }
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    /// Through the real window procedure (created hidden, never activated): messages sent back
+    /// into it while one of its handlers runs (WM_CTLCOLORSTATIC from SetDlgItemText, ...) still
+    /// get the app's colours, even while the state is borrowed; typing, picking and Save work.
+    #[test]
+    fn win32_dialog_proc_reenters_and_saves() {
+        let template = template(false);
+        let state = State::new(&amman(), false, false, Opened::Hidden);
+        unsafe {
+            let hwnd = CreateDialogIndirectParamW(
+                GetModuleHandleW(None).ok().map(Into::into),
+                template.as_ptr().cast(),
+                None,
+                Some(dialog_proc),
+                LPARAM((&raw const state) as isize),
+            )
+            .unwrap();
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            assert_ne!(GetForegroundWindow(), hwnd);
+            assert_eq!(text_of(hwnd, CITY_NOW), "Amman, JO");
+            let label = GetDlgItem(Some(hwnd), CITY_NOW.into()).unwrap();
+            let dc = GetDC(Some(hwnd));
+            {
+                let _held = state.data.borrow_mut();
+                let _fonts = state.fonts.borrow_mut();
+                let brush = SendMessageW(hwnd, WM_CTLCOLORSTATIC, Some(WPARAM(dc.0 as usize)), Some(LPARAM(label.0 as isize)));
+                assert_eq!(brush.0, state.bg.0 as isize, "colours while a handler holds the state");
+            }
+            ReleaseDC(Some(hwnd), dc);
+            set_text(hwnd, CITY_EDIT, "mecca"); // EN_CHANGE: search
+            send(hwnd, CITY_LIST, LB_SETCURSEL, 0, 0);
+            let list = GetDlgItem(Some(hwnd), CITY_LIST.into()).unwrap();
+            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(((LBN_SELCHANGE as usize) << 16) | CITY_LIST as usize)), Some(LPARAM(list.0 as isize)));
+            assert_eq!(text_of(hwnd, CITY_NOW), "Makkah, SA");
+            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(SAVE as usize)), Some(LPARAM(0)));
+            let saved = state.data.borrow_mut().saved.take().unwrap();
+            assert_eq!(saved.prefs.city.map(|c| (c.name, c.country)), Some(("Makkah".to_string(), "SA".to_string())));
+            assert_eq!(saved.prefs.asr, Some(AsrMethod::Hanafi));
             DestroyWindow(hwnd).unwrap();
         }
     }

@@ -4582,11 +4582,18 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_OPEN_SETTINGS => {
                 // Modal (its own message loop) with the app not borrowed, so the strip keeps
                 // ticking. A second request while it is open brings that one to the front.
+                // wParam 1: first run, opened by PrayerBar itself (shown without activation).
+                use prayerbar::settings_window::Opened;
+                let opened = if wp.0 == 1 { Opened::Automatically } else { Opened::ByUser };
                 let current = prayerbar::prefs::load(SETTINGS_KEY);
-                if let Some(new) = prayerbar::settings_window::show(hwnd, &current) {
+                if let Some(new) = prayerbar::settings_window::show(hwnd, &current, opened) {
                     prayerbar::prefs::save(SETTINGS_KEY, &new);
-                    // The strip and the card show the new city / method / clock at once.
-                    with_app(|a| a.refresh());
+                    // The strip and the card show the new city / method / clock at once. Not
+                    // after Exit was chosen while the window was open: the main window (and the
+                    // dialog it owned) is gone then.
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        with_app(|a| a.refresh());
+                    }
                 }
                 LRESULT(0)
             }
@@ -4729,9 +4736,10 @@ fn main() {
             }
             a.refresh();
         });
-        // First run: no city yet, so the settings window asks for one (once the strip is up).
+        // First run: no city yet, so the settings window asks for one (once the strip is up),
+        // once per start: cancelled, it opens again only from a click or the menu.
         if prayerbar::prefs::load(SETTINGS_KEY).city.is_none() {
-            let _ = PostMessageW(Some(main), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(main), WM_OPEN_SETTINGS, WPARAM(1), LPARAM(0));
         }
         SetTimer(Some(main), TIMER_POLL, POLL_MS, None);
         SetTimer(Some(main), TIMER_PLACE, 1000, None);

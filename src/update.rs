@@ -116,7 +116,8 @@ fn latest_release() -> Result<Release, String> {
     parse_release(&String::from_utf8_lossy(&body)).ok_or_else(|| "unexpected answer from GitHub".into())
 }
 
-/// Every release that has a setup, newest first (for installing a chosen, also older, version).
+/// Every release that has a setup, newest first. Only the setup's "Other versions..." page
+/// calls it, when the user opens that page; the app itself never does.
 pub fn list_releases() -> Result<Vec<Release>, String> {
     list_releases_with(http_get)
 }

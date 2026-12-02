@@ -239,7 +239,6 @@ const SIDE_LEFT: u32 = 1;
 const SIDE_ICONS: u32 = 2;
 const SIDE_BEFORE: u32 = 3;
 const SIDE_FREE: u32 = 4;
-const HELP_RELEASES: usize = 5;
 
 pub const MAIN_CLASS: windows::core::PCWSTR = w!("PrayerBar.Main");
 const STRIP_CLASS: windows::core::PCWSTR = w!("PrayerBar.Strip");
@@ -3539,49 +3538,6 @@ fn wait_for_updater() {
     }
 }
 
-/// The Help menu's list of releases in the settings: "version page" per line, newest first.
-const RELEASES_VALUE: &str = "RecentReleases";
-
-/// `--releases`: asks GitHub for the latest releases and stores them.
-fn fetch_releases() {
-    match prayerbar::update::list_releases() {
-        Ok(found) => {
-            let lines: Vec<String> =
-                found.into_iter().filter(|r| !r.prerelease).take(HELP_RELEASES).map(|r| format!("{} {}", r.version, r.page_url)).collect();
-            dbg_log(&format!("recent releases: {} loaded", lines.len()));
-            prayerbar::util::reg_set_string(SETTINGS_KEY, RELEASES_VALUE, &lines.join("\n"));
-        }
-        Err(e) => dbg_log(&format!("recent releases: {e}")),
-    }
-}
-
-/// The stored lines as (version, page); only pages of this repository's releases are taken.
-fn parse_releases(text: &str) -> Vec<(String, String)> {
-    let pages = format!("https://github.com/{}/releases/", prayerbar::update::REPO);
-    text.lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(_, page)| page.starts_with(&pages))
-        .map(|(version, page)| (version.to_string(), page.to_string()))
-        .collect()
-}
-
-/// The latest releases (version, page), newest first, for the Help menu: the stored list. It is
-/// refreshed at start and at most once an hour (when the menu opens) by a short-lived process, so
-/// the network libraries (about 1 MB of memory) are not loaded into this one for it.
-fn recent_releases() -> Vec<(String, String)> {
-    static ASKED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    let list = parse_releases(&prayerbar::util::reg_get_string(SETTINGS_KEY, RELEASES_VALUE).unwrap_or_default());
-    let again = std::time::Duration::from_secs(if list.is_empty() { 60 } else { 3600 });
-    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-    if asked.is_none_or(|at| at.elapsed() > again) {
-        *asked = Some(Instant::now());
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).arg("--releases").spawn();
-        }
-    }
-    list
-}
-
 fn trim_memory() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
@@ -4825,11 +4781,6 @@ fn main() {
     unsafe {
         // The language of the settings (PrayerPrefs.language), else Windows' own.
         prayerbar::i18n::set_lang(prayerbar::prefs::load(SETTINGS_KEY).language);
-        // `--releases`: the Help menu's list, fetched in a process that ends right after.
-        if std::env::args().any(|a| a == "--releases") {
-            fetch_releases();
-            return;
-        }
         // `--update-check`: the automatic check, in a process that ends right after.
         if std::env::args().any(|a| a == "--update-check") {
             std::process::exit(update_check_code(&prayerbar::update::check()));
@@ -4911,9 +4862,6 @@ fn main() {
         if auto_update() {
             SetTimer(Some(main), TIMER_AUTO_UPDATE, AUTO_UPDATE_DELAY_MS, None);
         }
-        // The Help menu's latest releases, asked for now, so they are there the first time the
-        // menu opens (not "Loading...").
-        let _ = recent_releases();
         // Started by the setup after an update: say so once.
         if let Some(old) = prayerbar::util::reg_get_string(SETTINGS_KEY, "UpdatedFrom") {
             prayerbar::util::reg_delete_value(SETTINGS_KEY, "UpdatedFrom");
@@ -5092,14 +5040,6 @@ mod tests {
             assert_eq!(e.level_text, "No times", "at {h}:30");
             assert!(e.detail.is_empty());
         }
-    }
-
-    #[test]
-    fn stored_releases() {
-        let page = format!("https://github.com/{}/releases/tag/v2.2", prayerbar::update::REPO);
-        let text = format!("2.2 {page}\n2.1 https://example.com/x\nnonsense\n");
-        assert_eq!(parse_releases(&text), [("2.2".to_string(), page)]);
-        assert!(parse_releases("").is_empty());
     }
 
     #[test]

@@ -36,7 +36,7 @@ jobs:
       - name: Build and test the setup
         shell: pwsh
         run: |
-          $env:BH_PAYLOAD_DIR = Join-Path $PWD 'target\release'
+          $env:PB_PAYLOAD_DIR = Join-Path $PWD 'target\release'
           cargo test --release --manifest-path installer/Cargo.toml
           cargo build --release --manifest-path installer/Cargo.toml
 

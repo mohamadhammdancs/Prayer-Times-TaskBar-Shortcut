@@ -470,10 +470,6 @@ fn unregister_app(ed: &Edition, log: &Log, dir: &Path, removed: &mut Vec<String>
 /// Install information in the settings key: removed on uninstall even when the settings stay.
 const INSTALL_VALUES: [&str; 4] = ["InstallLocation", "Version", "InstalledOn", "UpdatedFrom"];
 
-
-
-
-
 /// Uninstalls: stops the program, removes its files, shortcuts, autostart and the Settings > Apps
 /// entry. The settings and data stay unless `purge`:
 /// the user decides that in the uninstall window (or with /purge). Errors are collected and
@@ -588,8 +584,6 @@ mod tests {
         assert!(!owned_run_command(r"C:\Apps\PrayerBar\backup.exe", exe));
     }
 
-
-
     #[test]
     fn plans_tell_update_from_downgrade() {
         assert_eq!(plan_for(false, None, "1.6"), Plan::Install);
@@ -680,10 +674,10 @@ mod tests {
         drop(apps);
         assert!(st.dir.join(SETUP_COPY).exists());
         // The user's own data appears: a setting and a file in the data folder.
-        inst::create(HKCU, &format!(r"{}\Thresholds", ed.settings_key)).unwrap().set_dword("dev", 20);
+        inst::create(HKCU, &format!(r"{}\Options", ed.settings_key)).unwrap().set_dword("level", 20);
         let data = prayerbar::util::data_dir(ed.short);
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("History.bin"), b"BHH2").unwrap();
+        std::fs::write(data.join("Cache.bin"), b"PBC1").unwrap();
         // Reinstall with a new build: replaced in place, still one Settings > Apps entry.
         let payload_b = b"MZ second build".repeat(1000);
         install(&ed, &payload_b, &log, &st, &c, &none).unwrap();
@@ -704,7 +698,7 @@ mod tests {
         // No temporary files left in the program folder.
         let leftovers = std::fs::read_dir(&st.dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".new")).count();
         assert_eq!(leftovers, 0);
-        // Uninstall, keeping settings and history.
+        // Uninstall, keeping settings and data.
         let st = read_state(&ed);
         uninstall(&ed, &log, &st, false, &none).unwrap();
         assert!(!st.exe.exists() && !st.dir.join(SETUP_COPY).exists());
@@ -713,8 +707,8 @@ mod tests {
         let k = inst::open(HKCU, ed.settings_key, false).expect("settings kept");
         assert!(k.get("Version").is_none() && k.get("InstallLocation").is_none());
         drop(k);
-        assert!(inst::open(HKCU, &format!(r"{}\Thresholds", ed.settings_key), false).and_then(|k| k.get("dev")).is_some());
-        assert!(data.join("History.bin").exists());
+        assert!(inst::open(HKCU, &format!(r"{}\Options", ed.settings_key), false).and_then(|k| k.get("level")).is_some());
+        assert!(data.join("Cache.bin").exists());
         assert!(!read_state(&ed).installed);
         // Install again: the kept settings are there; then remove everything.
         install(&ed, &payload_a, &log, &read_state(&ed), &c, &none).unwrap();

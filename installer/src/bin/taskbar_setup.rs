@@ -7,7 +7,7 @@ mod setup;
 #[path = "../window.rs"]
 mod window;
 
-const PAYLOAD: &[u8] = include_bytes!(concat!(env!("BH_PAYLOAD_DIR"), "/prayerbar.exe"));
+const PAYLOAD: &[u8] = include_bytes!(concat!(env!("PB_PAYLOAD_DIR"), "/prayerbar.exe"));
 
 fn main() {
     let ed = prayerbar::install::TASKBAR;

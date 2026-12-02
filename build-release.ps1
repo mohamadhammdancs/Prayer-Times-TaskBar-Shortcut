@@ -15,7 +15,7 @@ if ($LASTEXITCODE) { throw 'cargo build failed' }
 $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
 $release = Join-Path $target 'release'
 
-$env:BH_PAYLOAD_DIR = $release
+$env:PB_PAYLOAD_DIR = $release
 cargo build --release --manifest-path installer\Cargo.toml
 if ($LASTEXITCODE) { throw 'setup build failed' }
 

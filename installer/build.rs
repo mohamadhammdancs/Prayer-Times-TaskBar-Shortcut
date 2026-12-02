@@ -3,8 +3,8 @@
 mod resources;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=BH_PAYLOAD_DIR");
-    let dir = std::env::var("BH_PAYLOAD_DIR").expect("set BH_PAYLOAD_DIR to the folder with prayerbar.exe");
+    println!("cargo:rerun-if-env-changed=PB_PAYLOAD_DIR");
+    let dir = std::env::var("PB_PAYLOAD_DIR").expect("set PB_PAYLOAD_DIR to the folder with prayerbar.exe");
     let p = std::path::Path::new(&dir).join("prayerbar.exe");
     assert!(p.exists(), "missing payload file {}", p.display());
     println!("cargo:rerun-if-changed={}", p.display());

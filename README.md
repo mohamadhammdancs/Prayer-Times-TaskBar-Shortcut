@@ -5,9 +5,23 @@
 <p align="center"><b>Prayer times on the Windows taskbar.</b><br>
 The next prayer and a countdown, right next to the notification area. Hover for today's prayers, click for settings.</p>
 
-## Status
+## Download
 
-Work in progress. This is the first import: the program still contains BatteryHub's device code, which is being removed and replaced by prayer-time features.
+Get the latest files from the [Releases page](https://github.com/mohamadhammdancs/Prayer-Times-TaskBar-Shortcut/releases):
+
+- **PrayerBar-Setup-v<version>.exe**: installs for your user (no admin needed), adds a Start-menu entry and an uninstall entry in Settings > Apps.
+- **PrayerBar.exe**: portable, just run it from any folder. Nothing is installed.
+- **SHA256SUMS.txt**: checksums of both files.
+
+<!-- Screenshots: to be added. -->
+
+## Setting your city
+
+Right-click the strip (or click it) to open the settings, search for your city, and press **Set city**. Times are calculated on your PC from the city's coordinates, so no internet connection is needed.
+
+## Languages
+
+English and Arabic (right-to-left). Pick the language in the settings.
 
 ## Credit and license
 
@@ -19,7 +33,7 @@ Licensed under the **GNU General Public License v3.0 or later** (see `LICENSE`).
 
 ## Data
 
-City data (planned): derived from [GeoNames](https://www.geonames.org/), licensed CC BY 4.0. *(Attribution placeholder, to be completed when the data is bundled.)*
+City data is derived from [GeoNames](https://www.geonames.org/), licensed CC BY 4.0.
 
 No telemetry. Your location never leaves your PC. The only network use is the optional update check against GitHub.
 
@@ -31,6 +45,20 @@ PrayerBar is not code-signed, so Windows SmartScreen may show "Windows protected
 
 PrayerBar uses its own window classes, mutex, registry key, folders and autostart entry, so it runs next to an installed BatteryHub without interfering.
 
-## Attributions
+## Build from source
 
-City data © GeoNames (geonames.org), CC BY 4.0.
+Needs Windows and Rust (MSVC toolchain).
+
+```
+cargo build --release
+set PB_PAYLOAD_DIR=%CD%\target\release
+cargo build --release --manifest-path installer/Cargo.toml
+```
+
+The program is `target\release\prayerbar.exe`; the setup is `installer\target\release\PrayerBar-Setup.exe`. Tests: `cargo test --release --lib --bins`. Pushing a `v*` tag (for example `v0.1.0`) runs the release workflow, which publishes `PrayerBar.exe`, `PrayerBar-Setup-v0.1.0.exe` and `SHA256SUMS.txt`.
+
+## Credits
+
+- [BatteryHub](https://github.com/ferloom/Wireless-Device-Battery-Monitor) by ferloom, GPL-3.0-or-later (the base of this program).
+- City data: GeoNames (geonames.org), CC BY 4.0.
+- Prayer-time calculation: the `salah` crate, MIT, vendored in `vendor/salah`.

@@ -260,7 +260,7 @@ Method rules (from the spec): `Jordan` = Fajr 18°, Isha 18°, Maghrib +5 min (c
 ### Task 10: Installer and release workflow
 
 **Files:**
-- Modify: `installer/` (payload `prayerbar.exe`, `BH_PAYLOAD_DIR` env kept or renamed `PB_PAYLOAD_DIR`, title `PrayerBar Setup`, output `PrayerBar-Setup.exe`), `.github/workflows/ci.yml` (names)
+- Modify: `installer/` (payload `prayerbar.exe`, `PB_PAYLOAD_DIR` env kept or renamed `PB_PAYLOAD_DIR`, title `PrayerBar Setup`, output `PrayerBar-Setup.exe`), `.github/workflows/ci.yml` (names)
 - Create: `.github/workflows/release.yml` — on tag `v*`: `cargo test`, build app + installer, copy to `dist/PrayerBar.exe` and `dist/PrayerBar-Setup-v<tag>.exe`, write `dist/SHA256SUMS.txt` (`sha256sum` format, both files), `gh release create` with the three files. Pin actions by SHA as upstream does. `permissions: contents: write` only on this job.
 - Modify: `README.md` — download section (portable vs setup), screenshots placeholder, SmartScreen note, credits.
 

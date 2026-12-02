@@ -168,8 +168,11 @@ impl Ui {
             let log = Log::new(&format!("{} {} - Setup", ed.name, inst::version_label()), Some(sink));
             let progress = |f: f32, t: &str| target.post(WM_WORK, Work::Progress(f, t.to_string()));
             let r = match &release {
-                Some(r) => setup::install_release(&log, r, &c, &progress).map(|_| trf("PrayerBar {version} is installed.", &[("version", &format!("v{}", r.version))])),
-                None => setup::install(&ed, payload, &log, &st, &c, &progress).map(|_| trf("PrayerBar {version} is installed.", &[("version", &inst::version_label())])),
+                Some(r) => {
+                    setup::install_release(&log, r, &c, &progress).map(|_| trf("PrayerBar {version} is installed.", &[("version", &format!("v{}", r.version))]))
+                }
+                None => setup::install(&ed, payload, &log, &st, &c, &progress)
+                    .map(|_| trf("PrayerBar {version} is installed.", &[("version", &inst::version_label())])),
             };
             target.post(WM_WORK, Work::Finished(r));
         });
@@ -413,7 +416,8 @@ impl Ui {
         };
         b.text(&tr("On this PC"), lf, t.faint, rect(p + ip, y + ip - self.px(2.0), w - 2 * p - 2 * ip, self.px(18.0)), DT_LEFT | DT_SINGLELINE);
         b.text(&status, vf, status_c, rect(p + ip, y + ip + self.px(16.0), w - 2 * p - 2 * ip, self.px(22.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let mut where_ = if st.installed { st.dir.display().to_string() } else { trf("Installs to {path}", &[("path", &self.ed.default_dir().display().to_string())]) };
+        let mut where_ =
+            if st.installed { st.dir.display().to_string() } else { trf("Installs to {path}", &[("path", &self.ed.default_dir().display().to_string())]) };
         if st.running {
             where_ += &format!("  ·  {}", tr("running now (it is restarted)"));
         }
@@ -522,7 +526,13 @@ impl Ui {
                     b.rrect((w - p - self.px(8.0)) as f32, top, 3.0 * self.s, thumb, 1.5 * self.s, t.faint, 0.8);
                 }
                 if list.is_empty() {
-                    b.text(&tr("No releases found."), nf, t.dim, rect(p + self.px(16.0), y + self.px(16.0), w - 2 * p - self.px(32.0), self.px(20.0)), DT_LEFT | DT_SINGLELINE);
+                    b.text(
+                        &tr("No releases found."),
+                        nf,
+                        t.dim,
+                        rect(p + self.px(16.0), y + self.px(16.0), w - 2 * p - self.px(32.0), self.px(20.0)),
+                        DT_LEFT | DT_SINGLELINE,
+                    );
                 }
             }
         }
@@ -549,7 +559,8 @@ impl Ui {
             &format!("{} {}", self.ed.name, self.st.version.as_deref().map(inst::label_of).unwrap_or_default()),
         );
         let nf = self.fonts.get(self.px(14.0), 400, Face::Text);
-        let text = tr("The program, its shortcuts, its autostart entry and its entry in Settings > Apps are removed. If PrayerBar is running, it is closed first.");
+        let text =
+            tr("The program, its shortcuts, its autostart entry and its entry in Settings > Apps are removed. If PrayerBar is running, it is closed first.");
         // Room for three lines: translations run longer than English.
         b.text(&text, nf, t.dim, rect(p, y, w - 2 * p, self.px(62.0)), DT_LEFT | DT_WORDBREAK);
         y += self.px(76.0);

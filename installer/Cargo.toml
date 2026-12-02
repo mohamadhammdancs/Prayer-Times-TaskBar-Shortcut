@@ -6,7 +6,7 @@ rust-version = "1.99"
 license = "GPL-3.0-or-later"
 description = "Setup (install / update / uninstall) for PrayerBar"
 
-# The program files are embedded at build time: BH_PAYLOAD_DIR must be the folder that holds
+# The program files are embedded at build time: PB_PAYLOAD_DIR must be the folder that holds
 # prayerbar.exe (build-release.ps1 sets it).
 [[bin]]
 name = "PrayerBar-Setup"

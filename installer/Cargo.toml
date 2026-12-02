@@ -7,7 +7,7 @@ license = "GPL-3.0-or-later"
 description = "Setup (install / update / uninstall) for PrayerBar"
 
 # The program files are embedded at build time: PB_PAYLOAD_DIR must be the folder that holds
-# prayerbar.exe (build-release.ps1 sets it).
+# prayerbar.exe (the release workflow sets it to target/release).
 [[bin]]
 name = "PrayerBar-Setup"
 path = "src/bin/taskbar_setup.rs"

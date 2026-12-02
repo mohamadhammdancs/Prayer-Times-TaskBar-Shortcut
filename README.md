@@ -17,7 +17,10 @@ Get the latest files from the [Releases page](https://github.com/mohamadhammdanc
 
 ## Setting your city
 
-Right-click the strip (or click it) to open the settings, search for your city, and press **Set city**. Times are calculated on your PC from the city's coordinates, so no internet connection is needed.
+Click the strip to open the settings (or right-click it and choose **Settings…**), search for your city by its English or Arabic name, and press **Save**. Times are calculated on your PC from the city's coordinates, so no internet connection is needed.
+
+- **Clock and time zone:** times follow your PC's clock and time zone. Set Windows to the city's time zone, otherwise the times are off by the difference.
+- **Calculation method:** the automatic choice follows the city's country. Where there is no single authority (for example London), pick the method your mosque uses.
 
 ## Languages
 
@@ -35,7 +38,9 @@ Licensed under the **GNU General Public License v3.0 or later** (see `LICENSE`).
 
 City data is derived from [GeoNames](https://www.geonames.org/), licensed CC BY 4.0.
 
-No telemetry. Your location never leaves your PC. The only network use is the optional update check against GitHub.
+No telemetry. Your location never leaves your PC. PrayerBar goes online only to check GitHub for updates: when you choose **Check for updates**, or at start if you turned on the automatic check (off by default). With the automatic check off, the app does not use the network at all.
+
+Release signing is off for v1: releases are checked against `SHA256SUMS.txt` from the same GitHub release, not against a signature.
 
 ## Windows SmartScreen
 

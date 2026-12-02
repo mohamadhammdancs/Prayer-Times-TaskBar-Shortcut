@@ -9,7 +9,8 @@ fn main() {
     let version = std::fs::read_to_string(root.join("VERSION")).unwrap().trim().to_string();
     println!("cargo:rerun-if-changed=VERSION");
     println!("cargo:rustc-env=BH_VERSION={version}");
-    // Public half of the release-signing key (scripts/new-signing-key.ps1): when present, the
+    // Public half of a release-signing key (off for v1: no such file is committed and the release
+    // workflow writes no SHA256SUMS.txt.sig). When present, the
     // updater only starts setups whose SHA256SUMS.txt carries a valid signature from it.
     let key = root.join("release-signing.pub");
     println!("cargo:rerun-if-changed={}", key.display());

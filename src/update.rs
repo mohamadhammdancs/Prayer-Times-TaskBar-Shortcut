@@ -5,7 +5,7 @@
 //!  * every release asset must come from `https://github.com/<REPO>/releases/download/`, and
 //!    every redirect must stay on HTTPS and on GitHub's own hosts;
 //!  * the release must have SHA256SUMS.txt listing the setup, and the setup's SHA-256 must match;
-//!  * when this build carries a release-signing public key (see scripts/new-signing-key.ps1),
+//!  * when this build carries a release-signing public key (release-signing.pub; off for v1),
 //!    SHA256SUMS.txt must also carry a valid ECDSA P-256 signature (SHA256SUMS.txt.sig) made with
 //!    the matching private key. Checksums from the same place as the file only catch a broken
 //!    download; the signature also catches a release someone else uploaded;

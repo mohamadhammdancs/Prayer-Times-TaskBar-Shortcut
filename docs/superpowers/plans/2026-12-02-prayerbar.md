@@ -4,7 +4,7 @@
 
 **Goal:** A Windows taskbar widget showing the next prayer + countdown, a hover card with today's prayers, a settings window on click, and prayer-time notifications — shipped as `PrayerBar.exe` (portable) and `PrayerBar-Setup-vX.Y.exe`.
 
-**Architecture:** Fork BatteryHub v2.2 (Rust, GPL-3.0). Keep its taskbar strip, hover card rendering, installer, updater and i18n; delete every device/battery module. Feed the strip one synthetic `DeviceStatus` entry built from a new pure `prayer` module (wrapping the `salah` crate), exactly as the approved spike did (`D:\Projects\prayerbar-spike`, see `demo_devices()` and `render_prayer_card` in `src/bin/taskbar.rs`).
+**Architecture:** Fork BatteryHub v2.2 (Rust, GPL-3.0). Keep its taskbar strip, hover card rendering, installer, updater and i18n; delete every device/battery module. Feed the strip one synthetic `DeviceStatus` entry built from a new pure `prayer` module (wrapping the `salah` crate), exactly as the approved spike did (the sibling `prayerbar-spike` checkout, see `demo_devices()` and `render_prayer_card` in `src/bin/taskbar.rs`).
 
 **Tech Stack:** Rust 2024 (MSVC), `windows` 0.62, `salah` 0.7.6, `chrono` 0.4, GeoNames `cities15000` (CC-BY 4.0), GitHub Actions.
 
@@ -21,7 +21,7 @@
 - Countdown text: `Asr 1h 12m`; under an hour `Asr 42m`. Icon: crescent U+E708 (Segoe Fluent/MDL2).
 - Prayer times within **±2 min** of the reference table in Task 2.
 - Idle memory/CPU in BatteryHub's class (low single-digit MB working set).
-- Build env (C: is full — everything on D:): `RUSTUP_HOME=D:\Dev\rustup CARGO_HOME=D:\Dev\cargo TMP=D:\Dev\tmp TEMP=D:\Dev\tmp`, cargo = `C:\Users\orlin\.cargo\bin\cargo.exe`. Commands below write `cargo` for short.
+- Build env: the build machine's system drive is full, so RUSTUP_HOME, CARGO_HOME, TMP and TEMP all point to folders on its D: drive, and cargo is called by its full path. Commands below write `cargo` for short.
 - GitHub repo not created yet: use the constant `REPO = "mohamadhammdancs/Prayer-Times-TaskBar-Shortcut"`; Task 11 leaves it for Hammdan to fill in.
 
 ## Review Focus
@@ -37,7 +37,7 @@
 ### Task 1: Import BatteryHub and give PrayerBar its own identity
 
 **Files:**
-- Create: everything from `D:\Projects\prayerbar-spike` at upstream commit `e4d771a` (use `git -C D:\Projects\prayerbar-spike archive e4d771a`, i.e. *without* the spike edits), excluding `bench/`, `examples/`, `.github/FUNDING.yml`, `.github/workflows/close-confirmed.yml`.
+- Create: everything from the sibling `prayerbar-spike` checkout at upstream commit `e4d771a` (use `git -C ../prayerbar-spike archive e4d771a`, i.e. *without* the spike edits), excluding `bench/`, `examples/`, `.github/FUNDING.yml`, `.github/workflows/close-confirmed.yml`.
 - Modify: `Cargo.toml` (package `prayerbar`, `default-run = "prayerbar"`, single `[[bin]] name = "prayerbar" path = "src/bin/taskbar.rs"`; drop the `batteryhub-json` bin; lib name `prayerbar`), `installer/Cargo.toml`, `VERSION` → `0.1.0.0`
 - Modify: `src/install.rs` (`PRODUCT = "PrayerBar"`; `TASKBAR` edition: name `"PrayerBar"`, short `"PrayerBar"`, exe `"prayerbar.exe"`, settings_key `r"Software\PrayerBar"`, window_class `"PrayerBar.Main"`, run_value `Some("PrayerBar")`, description `"Prayer times on the taskbar"`), `root_dir()` → `%LOCALAPPDATA%\Programs\PrayerBar`
 - Modify: `src/bin/taskbar.rs` class constants → `PrayerBar.Main`, `PrayerBar.Strip`, `PrayerBar.Card`; mutex `Local\PrayerBar`; main window title `PrayerBar`; tray tip `PrayerBar`
@@ -49,7 +49,7 @@
 **Interfaces:**
 - Produces: crate `prayerbar` (replace every `batteryhub::` path), `prayerbar::install::TASKBAR.settings_key == r"Software\PrayerBar"`.
 
-- [ ] **Step 1:** Copy the upstream tree (archive, not the spike's working copy) into `D:\Projects\prayerbar`, keeping `docs/`.
+- [ ] **Step 1:** Copy the upstream tree (archive, not the spike's working copy) into this repository's root, keeping `docs/`.
 - [ ] **Step 2:** Apply the renames above; `grep -rn "batteryhub::" src installer` → 0 hits.
 - [ ] **Step 3:** Run `cargo build --release` and `cargo test --release --lib --bins`. Expected: both succeed (upstream tests still pass; fix any test that asserted old names/URLs to the new ones).
 - [ ] **Step 4:** Run `grep -rniE "BatteryHub|ferloom" src installer/src res Cargo.toml` — only allowed hits: the `tray_probe` skip, copyright headers, README credit.

@@ -105,7 +105,7 @@ Removed `windows` crate features that only devices needed.
   EG→Egyptian, PK/IN/BD→Karachi, TR→Turkey (Diyanet), MY/ID/SG→Singapore/
   MUIS-style, IR→Tehran, KW→Kuwait, QA→Qatar, US/CA→ISNA, GB/EU→MWL default.
   JO→Jordan Awqaf (custom: Fajr 18°, Isha 18°, Maghrib +5 min — no `salah`
-  preset; used in the spike and accepted by Hammdan, who is in Amman).
+  preset; used in the spike and accepted by the owner).
   Unknown country → MWL. The builder should confirm each entry against
   `salah`'s presets.
   *(Claude's call)* **The official authority wins over any rule of thumb.**
@@ -180,7 +180,7 @@ is out of scope for v1 (SmartScreen warning expected; note it in README).
 - `grep` finds no BatteryHub device code, links, or branding left.
 
 ## Learnings from the spike (2026-12-02)
-- Spike at `D:\Projects\prayerbar-spike`: BatteryHub's `demo_devices()` hook
+- Spike in a sibling `prayerbar-spike` checkout: BatteryHub's `demo_devices()` hook
   + a `render_prayer_card` built on `render_sensor_card` was enough to show
   the entry and card. Hammdan approved the look ("love it").
 - Arabic names render correctly in the card with the existing fonts.

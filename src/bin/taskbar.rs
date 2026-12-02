@@ -3041,19 +3041,9 @@ impl App {
         }
     }
 
-    /// The mouse left the strip. An open card stays while the mouse moves onto it (the gap
-    /// between the two is crossed in a moment); TIMER_AWAY then watches where it is.
+    /// The mouse left the strip: the card closes at once.
     fn leave_strip(&mut self) {
-        self.tracking = false;
-        self.set_hovered(HWND::default());
-        if !self.card.0.is_null() && self.card_anim.visible && self.card_anim.showing {
-            self.card_away = Some(Instant::now());
-            unsafe {
-                SetTimer(Some(self.main), TIMER_AWAY, 50, None);
-            }
-        } else {
-            self.hide_tip();
-        }
+        self.hide_tip();
     }
 
     /// TIMER_AWAY: keeps the card while the mouse is on it, and closes it once the mouse has been
@@ -3080,11 +3070,15 @@ impl App {
         if self.card_anim.prev.take().is_some() {
             self.card_frame(1.0);
         }
-        self.card_anim.showing = false;
-        self.card_anim.at = Some(Instant::now());
+        // No fade-out: the card is gone the moment the mouse leaves.
         unsafe {
-            SetTimer(Some(self.main), TIMER_CARD, 15, None);
+            let _ = KillTimer(Some(self.main), TIMER_CARD);
+            let _ = ShowWindow(self.card, SW_HIDE);
         }
+        self.card_anim = CardAnim::default();
+        self.card_surface = None;
+        self.blur_scratch = BlurScratch::default();
+        self.card_cache.clear();
     }
 
     /// One animation frame: `t` 0..1 of the running fade-in (with a short rise), fade-out, or
@@ -4594,10 +4588,6 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 show_menu(Some(hwnd));
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN => {
-                with_app(|a| a.open_settings());
-                LRESULT(0)
-            }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -4721,9 +4711,6 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 match (lp.0 & 0xFFFF) as u32 {
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
                         let _ = PostMessageW(Some(hwnd), WM_TRAY_MENU, WPARAM(0), LPARAM(0));
-                    }
-                    WM_LBUTTONUP => {
-                        with_app(|a| a.open_settings());
                     }
                     _ => {}
                 }

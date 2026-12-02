@@ -3,7 +3,7 @@
 <h1 align="center">PrayerBar</h1>
 
 <p align="center"><b>Prayer times on the Windows taskbar.</b><br>
-The next prayer and a countdown, right next to the notification area. Hover for today's prayers, click for settings.</p>
+The next prayer and a countdown, right next to the notification area. Hover for today's prayers, right-click for settings.</p>
 
 ## Download
 
@@ -17,7 +17,7 @@ Get the latest files from the [Releases page](https://github.com/mohamadhammdanc
 
 ## Setting your city
 
-Click the strip to open the settings (or right-click it and choose **Settings…**), search for your city by its English or Arabic name, and press **Save**. Times are calculated on your PC from the city's coordinates, so no internet connection is needed.
+Right-click the strip and choose **Settings…**, search for your city by its English or Arabic name, and press **Save**. Times are calculated on your PC from the city's coordinates, so no internet connection is needed.
 
 - **Clock and time zone:** times follow your PC's clock and time zone. Set Windows to the city's time zone, otherwise the times are off by the difference.
 - **Calculation method:** the automatic choice follows the city's country. Where there is no single authority (for example London), pick the method your mosque uses.

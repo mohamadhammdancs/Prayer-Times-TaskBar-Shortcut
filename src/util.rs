@@ -12,17 +12,17 @@ pub fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Diagnostic line in `%TEMP%\bh2.log`, only when PrayerBar runs with the BH_DEBUG environment
-/// variable set (the same file the taskbar program logs to).
-/// BH_DEBUG is set (debug_log writes).
+/// PB_DEBUG is set: diagnostic lines go to `%TEMP%\prayerbar.log` (see `debug_log`).
 pub fn debug_on() -> bool {
-    std::env::var_os("BH_DEBUG").is_some()
+    std::env::var_os("PB_DEBUG").is_some()
 }
 
+/// Diagnostic line in `%TEMP%\prayerbar.log`, only when PrayerBar runs with the PB_DEBUG
+/// environment variable set (the same file the taskbar program logs to).
 pub fn debug_log(msg: impl FnOnce() -> String) {
-    if std::env::var_os("BH_DEBUG").is_some() {
+    if std::env::var_os("PB_DEBUG").is_some() {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("bh2.log")) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("prayerbar.log")) {
             let _ = writeln!(f, "{}", msg());
         }
     }

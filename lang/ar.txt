@@ -4,6 +4,7 @@
 @name = العربية
 
 24-hour clock = نظام 24 ساعة
+A new update is available:\n\n        {current}  ->  {new}\n\nDo you want to update now?\n\nPrayerBar.exe is downloaded from GitHub, checked against the release's SHA-256 checksum and replaced; PrayerBar then restarts with your settings. = يتوفر تحديث جديد:\n\n        {current}  ->  {new}\n\nهل تريد التحديث الآن؟\n\nيُنزَّل PrayerBar.exe من GitHub ويُتحقَّق منه بمطابقة المجموع الاختباري SHA-256 للإصدار ثم يحلّ محلّ الملف الحالي، ويُعاد تشغيل PrayerBar مع الاحتفاظ بإعداداتك.
 A new update is available:\n\n        {current}  ->  {new}\n\nDo you want to update now?\n\nThe setup is downloaded from GitHub, checked against the release's SHA-256 checksum and started; it keeps your settings and autostart. = يتوفر تحديث جديد:\n\n        {current}  ->  {new}\n\nهل تريد التحديث الآن؟\n\nيُنزَّل برنامج الإعداد من GitHub ويُتحقَّق منه بمطابقة المجموع الاختباري SHA-256 للإصدار ثم يُشغَّل، مع الاحتفاظ بإعداداتك وبالتشغيل التلقائي.
 About PrayerBar = حول PrayerBar
 All done = اكتمل كل شيء

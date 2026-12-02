@@ -35,7 +35,7 @@ const PORTABLE_NAME: &str = "PrayerBar.exe";
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Public key (X || Y, 64 bytes, hex) of the release-signing key, set at build time from
 /// `release-signing.pub` when that file exists. None: releases are checked with SHA-256 only.
-const RELEASE_KEY_HEX: Option<&str> = option_env!("BH_RELEASE_KEY");
+const RELEASE_KEY_HEX: Option<&str> = option_env!("PB_RELEASE_KEY");
 
 /// One downloadable file of a release.
 #[derive(Clone, Debug, PartialEq)]
@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     fn launch_uses_the_verified_path_while_the_file_is_still_locked() {
-        let dir = std::env::temp_dir().join(format!("bh-verified-setup-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pb-verified-setup-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("setup.exe");
         std::fs::write(&path, b"test setup").unwrap();

@@ -62,6 +62,11 @@ cargo build --release --manifest-path installer/Cargo.toml
 
 The program is `target\release\prayerbar.exe`; the setup is `installer\target\release\PrayerBar-Setup.exe`. Tests: `cargo test --release --lib --bins`. Pushing a `v*` tag runs the release workflow, which publishes `PrayerBar.exe`, `PrayerBar-Setup-v<version>.exe` and `SHA256SUMS.txt`. The tag must equal the `VERSION` file with trailing `.0` parts removed (`0.1.0.0` is tagged `v0.1`), digits and dots only; the workflow fails otherwise.
 
+## Diagnostics
+
+- `PB_DEBUG` (any value): PrayerBar writes a diagnostic log to `%TEMP%\prayerbar.log`.
+- `PB_SECOND_INSTANCE` (developers only): lets a second copy start next to a running one, for testing a build. Normally only one copy runs.
+
 ## Credits
 
 - [BatteryHub](https://github.com/ferloom/Wireless-Device-Battery-Monitor) by ferloom, GPL-3.0-or-later (the base of this program).

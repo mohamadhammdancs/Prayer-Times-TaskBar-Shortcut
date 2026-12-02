@@ -244,8 +244,8 @@ pub const MAIN_CLASS: windows::core::PCWSTR = w!("PrayerBar.Main");
 const STRIP_CLASS: windows::core::PCWSTR = w!("PrayerBar.Strip");
 const SETTINGS_KEY: &str = prayerbar::install::TASKBAR.settings_key;
 
-/// BH_PROFILE (measurements only): time spent on the hover card, written to the debug log
-/// (%TEMP%h2.log, with BH_DEBUG) each time the card closes.
+/// PB_PROFILE (measurements only): time spent on the hover card, written to the debug log
+/// (%TEMP%\prayerbar.log, with PB_DEBUG) each time the card closes.
 mod prof {
     use std::sync::atomic::{AtomicU64, Ordering};
     pub static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -257,7 +257,7 @@ mod prof {
         c.fetch_add(v, Ordering::Relaxed);
     }
     pub fn report() {
-        if std::env::var_os("BH_PROFILE").is_none() {
+        if std::env::var_os("PB_PROFILE").is_none() {
             return;
         }
         let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -1886,7 +1886,7 @@ impl App {
         if !self.use_tray_space || self.icons_mode || self.primary_hidden || self.vertical {
             self.tray_space.clear(self.main);
         }
-        if std::env::var_os("BH_FORCE_FALLBACK").is_some() {
+        if std::env::var_os("PB_FORCE_FALLBACK").is_some() {
             return;
         }
         // Icons aligned anew: the weather button and the task buttons move with no window opening
@@ -3498,10 +3498,18 @@ fn on_update_checked(main: HWND, check: prayerbar::update::Check) {
             prayerbar::window_results::spawn(main, WM_UPDATE_DOWNLOADED, move || prayerbar::update::download(&r));
         }
         Check::Available(r) => {
-            let text = trf(
-                "A new update is available:\n\n        {current}  ->  {new}\n\nDo you want to update now?\n\nThe setup is downloaded from GitHub, checked against the release's SHA-256 checksum and started; it keeps your settings and autostart.",
-                &[("current", &version_label()), ("new", &label_of(&r.version))],
-            );
+            let (current, new) = (version_label(), label_of(&r.version));
+            let args = [("current", current.as_str()), ("new", new.as_str())];
+            let text = match prayerbar::update::flavor() {
+                prayerbar::update::Flavor::Installed => trf(
+                    "A new update is available:\n\n        {current}  ->  {new}\n\nDo you want to update now?\n\nThe setup is downloaded from GitHub, checked against the release's SHA-256 checksum and started; it keeps your settings and autostart.",
+                    &args,
+                ),
+                prayerbar::update::Flavor::Portable => trf(
+                    "A new update is available:\n\n        {current}  ->  {new}\n\nDo you want to update now?\n\nPrayerBar.exe is downloaded from GitHub, checked against the release's SHA-256 checksum and replaced; PrayerBar then restarts with your settings.",
+                    &args,
+                ),
+            };
             if message(main, &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
                 prayerbar::window_results::spawn(main, WM_UPDATE_DOWNLOADED, move || prayerbar::update::download(&r));
             } else {
@@ -3961,9 +3969,9 @@ fn is_our_strip(h: HWND) -> bool {
 }
 
 fn dbg_log(msg: &str) {
-    if std::env::var_os("BH_DEBUG").is_some() {
+    if std::env::var_os("PB_DEBUG").is_some() {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("bh2.log")) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("prayerbar.log")) {
             let _ = writeln!(f, "{msg}");
         }
     }
@@ -4828,12 +4836,13 @@ fn main() {
         // After a portable update: let the old process end, then delete its renamed exe.
         wait_for_updater();
         prayerbar::update::remove_leftover_old();
-        // One instance only (diagnostic runs with BH_DEBUG may start a second one for testing).
+        // One instance only. PB_DEBUG (logging) does not change that; only PB_SECOND_INSTANCE, a
+        // developer switch for testing a build next to a running copy, lets a second one start.
         // GetLastError must be read right after CreateMutexW: reading an environment variable that
         // is not set overwrites it (ERROR_ENVVAR_NOT_FOUND), which used to let every copy start.
         let _mutex = CreateMutexW(None, true, w!("Local\\PrayerBar"));
         let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
-        let second_ok = std::env::var_os("BH_DEBUG").is_some() || std::env::var_os("BH_SECOND_INSTANCE").is_some();
+        let second_ok = std::env::var_os("PB_SECOND_INSTANCE").is_some();
         if already_running && !second_ok {
             return;
         }
@@ -4870,10 +4879,10 @@ fn main() {
                 a.shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
             }
             a.refresh_settings();
-            // BH_FORCE_FALLBACK (diagnostics): start with notification-area icons. Otherwise the
+            // PB_FORCE_FALLBACK (diagnostics): start with notification-area icons. Otherwise the
             // fallback is decided by tick() after FALLBACK_AFTER_TICKS, so a taskbar that is not
             // ready yet at sign-in does not make icons flash up for a second.
-            if std::env::var_os("BH_FORCE_FALLBACK").is_some() || a.icons_mode {
+            if std::env::var_os("PB_FORCE_FALLBACK").is_some() || a.icons_mode {
                 a.set_fallback(true);
             } else if a.ensure_strip() {
                 // Copies for other monitors right away (not at the first timer tick), so the

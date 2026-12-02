@@ -4,6 +4,7 @@
 @name = English
 
 24-hour clock = 24-hour clock
+A new update is available:\n\n        {current}  ->  {new}\n\nDo you want to update now?\n\nPrayerBar.exe is downloaded from GitHub, checked against the release's SHA-256 checksum and replaced; PrayerBar then restarts with your settings. = A new update is available:\n\n        {current}  ->  {new}\n\nDo you want to update now?\n\nPrayerBar.exe is downloaded from GitHub, checked against the release's SHA-256 checksum and replaced; PrayerBar then restarts with your settings.
 A new update is available:\n\n        {current}  ->  {new}\n\nDo you want to update now?\n\nThe setup is downloaded from GitHub, checked against the release's SHA-256 checksum and started; it keeps your settings and autostart. = A new update is available:\n\n        {current}  ->  {new}\n\nDo you want to update now?\n\nThe setup is downloaded from GitHub, checked against the release's SHA-256 checksum and started; it keeps your settings and autostart.
 About PrayerBar = About PrayerBar
 All done = All done

@@ -537,7 +537,7 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>, 
                 if class.starts_with("PrayerBar") || class.starts_with("BatteryHub") || matches!(class.as_str(), "TrayNotifyWnd" | "ReBarWindow32" | "MSTaskSwWClass" | "MSTaskListWClass") {
                     continue;
                 }
-                // Class / automation id / name: what covered the widget, in the log (BH_DEBUG).
+                // Class / automation id / name: what covered the widget, in the log (PB_DEBUG).
                 let label = if crate::util::debug_on() {
                     let name = e.CachedName().map(|s| s.to_string()).unwrap_or_default();
                     format!("{class}/{id}/{}", name.chars().take(30).collect::<String>())

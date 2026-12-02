@@ -8,7 +8,7 @@ fn main() {
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let version = std::fs::read_to_string(root.join("VERSION")).unwrap().trim().to_string();
     println!("cargo:rerun-if-changed=VERSION");
-    println!("cargo:rustc-env=BH_VERSION={version}");
+    println!("cargo:rustc-env=PB_VERSION={version}");
     // Public half of a release-signing key (off for v1: no such file is committed and the release
     // workflow writes no SHA256SUMS.txt.sig). When present, the
     // updater only starts setups whose SHA256SUMS.txt carries a valid signature from it.
@@ -17,7 +17,7 @@ fn main() {
     if let Ok(hex) = std::fs::read_to_string(&key) {
         let hex = hex.trim();
         assert!(hex.len() == 128 && hex.chars().all(|c| c.is_ascii_hexdigit()), "release-signing.pub must hold 64 bytes (X || Y) as hex");
-        println!("cargo:rustc-env=BH_RELEASE_KEY={hex}");
+        println!("cargo:rustc-env=PB_RELEASE_KEY={hex}");
     }
     let dir = root.join("res");
     resources::embed(&dir, "PrayerBar - prayer times on the taskbar");

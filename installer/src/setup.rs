@@ -353,7 +353,7 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
 /// Installs another release from GitHub (an older or a newer one): its setup is downloaded and
 /// verified like an update (SHA256SUMS.txt, signature when this build has a key) and run silently
 /// with the current choices. Its own setup then writes the program, the Settings > Apps entry
-/// (same key, so no duplicate) and the shortcuts; settings and history are kept.
+/// (same key, so no duplicate) and the shortcuts; settings are kept.
 pub fn install_release(log: &Log, r: &prayerbar::update::Release, c: &Choices, progress: Progress) -> Result<(), String> {
     log.step(format!("Installing v{} from GitHub", r.version));
     progress(0.05, &trf("Downloading {version}", &[("version", &format!("v{}", r.version))]));
@@ -616,7 +616,7 @@ mod tests {
         let had = State { installed: true, desktop: false, autostart: true, ..fresh.clone() };
         let c = default_choices(&had, &parse_opts(std::iter::empty()));
         assert!(c.autostart && !c.desktop);
-        // Uninstall keeps settings and history unless asked.
+        // Uninstall keeps the settings unless asked.
         assert!(!parse_opts(["/uninstall", "/S"].iter().map(|s| s.to_string())).purge);
     }
 
@@ -650,7 +650,7 @@ mod tests {
         let ed = Edition {
             name: "PrayerBar Setup Test",
             short: "SetupTest",
-            exe: "bh-setup-test.exe",
+            exe: "pb-setup-test.exe",
             settings_key: r"Software\PrayerBar\SetupTest",
             window_class: "PrayerBar.SetupTest.Main",
             run_value: Some("PrayerBar Setup Test"),

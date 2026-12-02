@@ -17,7 +17,7 @@ use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 
 pub const PRODUCT: &str = "PrayerBar";
 /// App version from the VERSION file (set by build.rs; may have four parts, e.g. 1.0.1.1).
-pub const VERSION: &str = env!("BH_VERSION");
+pub const VERSION: &str = env!("PB_VERSION");
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_ONCE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
 pub const STARTUP_APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
@@ -610,7 +610,7 @@ mod safety_tests {
 
     #[test]
     fn file_is_replaced_whole_and_no_temp_file_stays() {
-        let dir = std::env::temp_dir().join(format!("bh-install-file-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pb-install-file-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("program.exe");
         std::fs::write(&target, b"old").unwrap();
@@ -626,7 +626,7 @@ mod safety_tests {
     #[test]
     fn a_file_that_cannot_be_replaced_keeps_its_old_content() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = std::env::temp_dir().join(format!("bh-install-locked-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pb-install-locked-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("program.exe");
         std::fs::write(&target, b"old program").unwrap();

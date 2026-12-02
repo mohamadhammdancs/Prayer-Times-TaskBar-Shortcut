@@ -1,7 +1,7 @@
 //! The setup window: a Windows 11 style dialog drawn with PrayerBar's own toolkit
 //! (prayerbar::gui). Pages: home (what is installed, options, install / update / reinstall /
 //! downgrade, uninstall, other versions), versions (every release on GitHub), uninstall (with the
-//! choice to keep settings and history), progress (animated bar, current step, details) and the
+//! choice to keep the settings), progress (animated bar, current step, details) and the
 //! result. The work runs on a worker thread and reports back with window messages; the window
 //! repaints only when something changed and animates with a timer only while something moves.
 use std::cell::RefCell;
